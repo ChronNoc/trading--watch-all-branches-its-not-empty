@@ -15,10 +15,11 @@ import json
 from dataclasses import asdict, dataclass, field, replace
 from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from app.market.features import calculate_short_term_volatility
 from app.market.state import MarketState
+from app.paper.exit_policy import tighten_dynamic_stop, widen_target
 from app.research.causal_context import (
     CausalLevelTracker,
     derive_strategy_context,
@@ -27,6 +28,7 @@ from app.research.causal_context import (
 from app.research.replay_loader import (
     ReplayEvent,
     ReplayStats,
+    canonical_event_bytes,
     session_stream_paths,
     stream_session_events_with_stats,
 )
@@ -37,11 +39,12 @@ from app.strategy.order_flow import (
     TradeDirection,
     evaluate_day_trading_plan,
 )
+from app.strategy.profiles import thresholds_for_profile
 
 # v2 (2026-11-09): the strategy's book checks read only the top 10 levels per side (same as
 # Databento MBP-10 history), so builds and paper trades of v1 are rebuilt / kept apart.
 STRATEGY_VERSION = "order-flow-plan-v2"
-BUILDER_VERSION = "real-episodes-v2"
+BUILDER_VERSION = "real-episodes-v4"
 _NS_PER_SECOND = 1_000_000_000
 _REAL_PROVENANCES = frozenset({"REAL_DELAYED", "REAL_REPLAY", "REAL_REALTIME"})
 _COMPLETED_OUTCOMES = frozenset({"target_first", "stop_first", "timeout_exit"})
@@ -135,7 +138,7 @@ class EpisodeConfig:
     min_reward_risk: Decimal = Decimal("0")
     # Widen the target to at least this multiple of the real stop distance for
     # bigger trades (0 = use the strategy's own target). Never aims closer than the
-    # strategy's target. See app/paper/streaming_engine.py::_widen_target.
+    # strategy's target. See app/paper/exit_policy.py.
     target_reward_risk: Decimal = Decimal("0")
     # --- entry order type (paper engine only; see ExecutionConfig) -------------
     # "market" (default) takes liquidity and pays the spread + slippage. "limit"
@@ -205,6 +208,18 @@ class EpisodeConfig:
             raise ValueError("entry_cooldown_seconds must be non-negative")
         if self.time_stop_seconds <= 0:
             raise ValueError("time_stop_seconds must be positive")
+        for name in (
+            "break_even_trigger_ticks",
+            "break_even_lock_ticks",
+            "trail_activation_ticks",
+            "trail_distance_ticks",
+            "target_reward_risk",
+        ):
+            value = getattr(self, name)
+            if not value.is_finite() or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if self.trail_activation_ticks > 0 and self.trail_distance_ticks <= 0:
+            raise ValueError("trail_distance_ticks must be positive when trailing is armed")
 
     @property
     def slippage_model(self) -> SlippageModel:
@@ -347,7 +362,7 @@ class BuiltEpisode:
     def eligible_for_ledger(self) -> bool:
         """Return whether this episode can enter real paper performance."""
         return (
-            self.provenance == "REAL_DELAYED"
+            self.provenance in _REAL_PROVENANCES
             and self.outcome in _COMPLETED_OUTCOMES
             and not self.ordering_ambiguous
             and self.data_quality_ok
@@ -445,6 +460,7 @@ class BuildResult:
     # Entry fill model used ("market" or a "limit:..." tag), recorded in the build
     # summary so a mode change forces a rebuild (see build_orchestrator).
     entry_mode: str = "market"
+    replay_policy: str = ""
     completed: int = 0
     ambiguous: int = 0
     unfinished: int = 0
@@ -475,7 +491,6 @@ class _Pending:
     decision_event_index: int
     start_event_index: int
     decision_hash: str
-    source_hasher: Any
     audit_index: int
     awaiting_entry: bool = True
     entry_reference_price: Decimal = Decimal("0")
@@ -489,6 +504,8 @@ class _Pending:
     stop_touched: bool = False
     last_trade_price: Decimal | None = None
     last_event_index: int = 0
+    active_stop: Decimal | None = None
+    maximum_favorable_points: Decimal = Decimal("0")
     # Passive (maker) entry: the price the order rests at (captured once, from the
     # near touch) and the wall-time deadline after which an unfilled rest cancels.
     maker_limit_price: Decimal | None = None
@@ -512,6 +529,17 @@ def entry_mode_tag(cfg: EpisodeConfig) -> str:
     )
 
 
+def replay_policy_tag(cfg: EpisodeConfig) -> str:
+    """Return the strategy/exit settings that determine historical outcomes."""
+    return (
+        f"profile={cfg.strategy_profile}"
+        f",rr={cfg.target_reward_risk}"
+        f",be={cfg.break_even_trigger_ticks}:{cfg.break_even_lock_ticks}"
+        f",trail={cfg.trail_activation_ticks}:{cfg.trail_distance_ticks}"
+        f",timeout={cfg.timeout_seconds}"
+    )
+
+
 def build_episodes(
     session_dir: Path,
     *,
@@ -520,121 +548,285 @@ def build_episodes(
     config: EpisodeConfig | None = None,
     thresholds: OrderFlowThresholds | None = None,
     level_tracker: CausalLevelTracker | None = None,
+    keep_rejected_decisions: bool = True,
 ) -> BuildResult:
     """Stream one session through strategy, entry, and outcome state machines."""
     cfg = config or EpisodeConfig()
-    thr = thresholds or OrderFlowThresholds(
+    thr = thresholds or thresholds_for_profile(
+        cfg.strategy_profile,
         tick_size=cfg.tick_size,
         large_block_minimum=cfg.large_block_minimum,
         absorption_volume_minimum=cfg.absorption_volume_minimum,
     )
-    tracker = level_tracker or CausalLevelTracker()
-    result = BuildResult(session_id=session_id, provenance=provenance)
-    result.source_file_hashes = _source_hashes(session_dir)
-    result.entry_mode = entry_mode_tag(cfg)
-
     events_iter, replay_stats = stream_session_events_with_stats(session_dir)
-    result.ordering_mode = replay_stats.ordering_mode
-    from app.strategy.causal_window import CausalWindow
-
-    state = MarketState()
-    # The SAME time-spanned sampled window the streaming engine uses, so
-    # replay and streaming cannot drift into two different strategies.
-    window = CausalWindow(
-        span_seconds=cfg.window_span_seconds,
+    market = _SharedReplay(
+        window_span_seconds=cfg.window_span_seconds,
         sample_interval_ms=cfg.depth_sample_interval_ms,
+        tracker=level_tracker or CausalLevelTracker(),
     )
-    last_evaluation_market_ns = 0
-    pending: list[_Pending] = []
-    completed: list[BuiltEpisode] = []
-    decisions: list[DecisionAudit] = []
-    last_accepted: dict[tuple[str, str], int] = {}
-    stream_hasher = hashlib.sha256()
-    event_index = 0
-    decision_opportunities = 0
+    run = _EpisodeRun(
+        session_id=session_id,
+        provenance=provenance,
+        cfg=cfg,
+        thr=thr,
+        market=market,
+        ordering_mode=replay_stats.ordering_mode,
+        source_hashes=_source_hashes(session_dir),
+        keep_rejected_decisions=keep_rejected_decisions,
+    )
+    _replay(events_iter, (market,), (run,))
+    return run.finish(replay_stats)
 
-    for event in events_iter:
-        event_index += 1
-        canonical = _canonical_event_bytes(event)
-        stream_hasher.update(canonical)
-        state = state.update(event.payload)
-        window.observe(state, event_index=event_index)
-        reference = _reference_price(state)
-        tracker.observe(event.timestamp_ns, reference)
 
-        if pending:  # nothing pending: nothing to advance, so skip copying the window
-            _advance_pending(
-                pending,
-                completed,
-                decisions,
-                result,
-                event,
-                event_index,
-                canonical,
-                state,
-                window.view(),
-                cfg,
+def build_episodes_many(
+    session_dir: Path,
+    *,
+    session_id: str,
+    provenance: str,
+    configs: Sequence[EpisodeConfig],
+    keep_rejected_decisions: bool | Sequence[bool] = True,
+    also: "Callable[[ReplayEvent, MarketState], None] | None" = None,
+) -> tuple[BuildResult, ...]:
+    """Evaluate several policies from one physical read of a recorded session.
+
+    Every policy retains an independent decision state machine, dedupe history, and outcome
+    ledger, so results are identical to separate ``build_episodes`` calls. What does not depend
+    on a policy - the decoded events, their stream hash, the market state, the sampled window and
+    the causal levels - is computed once per event and shared (policies that size the window
+    differently each get their own).
+
+    ``keep_rejected_decisions=False`` drops the audit records of rejected evaluations (tens of
+    thousands per day and policy) for callers that only read the episodes; counts and episodes
+    are unchanged. One flag per policy may be given.
+
+    ``also`` is called with every event and the market state right after it: something else
+    that needs this session's events in order (training-row labeling) rides along on this
+    replay instead of decoding the session and rebuilding its book a second time.
+    """
+    if not configs:
+        return ()
+    keep = ([bool(keep_rejected_decisions)] * len(configs) if isinstance(keep_rejected_decisions, bool)
+            else [bool(flag) for flag in keep_rejected_decisions])
+    if len(keep) != len(configs):
+        raise ValueError("keep_rejected_decisions needs one flag per policy")
+    events_iter, replay_stats = stream_session_events_with_stats(session_dir)
+    source_hashes = _source_hashes(session_dir)
+    markets: dict[tuple[float, float], _SharedReplay] = {}
+    runs: list[_EpisodeRun] = []
+    for cfg, keep_rejected in zip(configs, keep):
+        sizing = (cfg.window_span_seconds, cfg.depth_sample_interval_ms)
+        market = markets.get(sizing)
+        if market is None:
+            market = markets[sizing] = _SharedReplay(
+                window_span_seconds=cfg.window_span_seconds,
+                sample_interval_ms=cfg.depth_sample_interval_ms,
+                tracker=CausalLevelTracker(),
             )
+        runs.append(
+            _EpisodeRun(
+                session_id=session_id,
+                provenance=provenance,
+                cfg=cfg,
+                thr=thresholds_for_profile(
+                    cfg.strategy_profile,
+                    tick_size=cfg.tick_size,
+                    large_block_minimum=cfg.large_block_minimum,
+                    absorption_volume_minimum=cfg.absorption_volume_minimum,
+                ),
+                market=market,
+                ordering_mode=replay_stats.ordering_mode,
+                source_hashes=source_hashes,
+                keep_rejected_decisions=keep_rejected,
+            )
+        )
+    _replay(events_iter, tuple(markets.values()), tuple(runs), also=also)
+    return tuple(run.finish(replay_stats) for run in runs)
 
-        if event_index < cfg.warmup_events or not _is_decision_opportunity(event, thr):
+
+def _replay(
+    events: Iterable[ReplayEvent],
+    markets: Sequence["_SharedReplay"],
+    runs: Sequence["_EpisodeRun"],
+    also: "Callable[[ReplayEvent, MarketState], None] | None" = None,
+) -> None:
+    """Feed every event to the shared market view(s), then to each policy that can act on it.
+
+    A policy acts only on a trade, or on a depth event whose size crosses its large-block
+    threshold after its warm-up. A depth event too small for every policy is therefore skipped
+    for all of them at once; nothing a policy would have done is left out.
+    """
+    smallest_block = min(run.thr.large_block_minimum for run in runs)
+    shortest_warmup = min(run.cfg.warmup_events for run in runs)
+    clock = markets[0]
+    for event in events:
+        canonical = event.canonical or canonical_event_bytes(event)
+        for market in markets:
+            market.advance(event, canonical)
+        if also is not None:
+            also(event, clock.state)
+        if event.kind == "trade":
+            for run in runs:
+                run.observe(event, None)
             continue
+        if clock.event_index < shortest_warmup:
+            continue
+        sizes = _depth_block_sizes(event)
+        if sizes[1] < smallest_block and not sizes[0].is_nan():
+            continue
+        for run in runs:
+            run.observe(event, sizes)
+
+
+class _SharedReplay:
+    """What every policy replaying one session sees identically, computed once per event."""
+
+    __slots__ = ("event_index", "hasher", "state", "window", "tracker", "reference", "_view")
+
+    def __init__(
+        self,
+        *,
+        window_span_seconds: float,
+        sample_interval_ms: float,
+        tracker: CausalLevelTracker,
+    ) -> None:
+        from app.strategy.causal_window import CausalWindow
+
+        self.event_index = 0
+        self.hasher = hashlib.sha256()
+        self.state = MarketState()
+        self.window = CausalWindow(span_seconds=window_span_seconds, sample_interval_ms=sample_interval_ms)
+        self.tracker = tracker
+        self.reference: Decimal | None = None
+        self._view: tuple[MarketState, ...] | None = None
+
+    def advance(self, event: ReplayEvent, canonical: bytes) -> None:
+        """Absorb one immutable replay event."""
+        self.event_index += 1
+        self.hasher.update(canonical)
+        self.state = state = self.state.update(event.payload)
+        self.window.observe(state, event_index=self.event_index)
+        self.reference = reference = _reference_price(state)
+        self.tracker.observe(event.timestamp_ns, reference)
+        self._view = None
+
+    def view(self) -> tuple[MarketState, ...]:
+        """The sampled window oldest-to-newest, built at most once per event."""
+        view = self._view
+        if view is None:
+            view = self._view = self.window.view()  # type: ignore[assignment]
+        return view  # type: ignore[return-value]
+
+
+class _EpisodeRun:
+    """One policy's decisions, pending setups and outcomes over a shared causal replay."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        provenance: str,
+        cfg: EpisodeConfig,
+        thr: OrderFlowThresholds,
+        market: _SharedReplay,
+        ordering_mode: str,
+        source_hashes: dict[str, str],
+        keep_rejected_decisions: bool = True,
+    ) -> None:
+        self.session_id = session_id
+        self.provenance = provenance
+        self.cfg = cfg
+        self.thr = thr
+        self.market = market
+        self.keep_rejected_decisions = keep_rejected_decisions
+        self.result = BuildResult(session_id=session_id, provenance=provenance)
+        self.result.source_file_hashes = source_hashes
+        self.result.entry_mode = entry_mode_tag(cfg)
+        self.result.replay_policy = replay_policy_tag(cfg)
+        self.result.ordering_mode = ordering_mode
+        self.evaluation_interval_ns = int(cfg.evaluation_interval_ms * 1e6)
+        self.last_evaluation_market_ns = 0
+        self.pending: list[_Pending] = []
+        self.completed: list[BuiltEpisode] = []
+        self.decisions: list[DecisionAudit] = []
+        self.last_accepted: dict[tuple[str, str], int] = {}
+        self.decision_opportunities = 0
+
+    def observe(self, event: ReplayEvent, depth_sizes: tuple[Decimal, Decimal] | None) -> None:
+        """Apply this policy to the event the shared replay has just absorbed.
+
+        ``depth_sizes`` is ``(previous, new)`` for a depth event and ``None`` for a trade.
+        """
+        cfg, thr, market = self.cfg, self.thr, self.market
+        event_index = market.event_index
+
+        if depth_sizes is None and self.pending:    # entries and outcomes only ever move on a trade
+            _advance_pending(self.pending, self.completed, self.decisions, self.result, event, market, cfg)
+
+        if event_index < cfg.warmup_events:
+            return
+        if depth_sizes is not None and not depth_sizes[0] < thr.large_block_minimum <= depth_sizes[1]:
+            return
+        interval_ns = self.evaluation_interval_ns
+        if interval_ns > 0 and event.timestamp_ns - self.last_evaluation_market_ns < interval_ns:
+            return
+        window = market.window
         if window.span_seconds < cfg.warmup_span_seconds or len(window) < 2:
-            continue
-        # Market-time evaluation cadence, identical to the streaming engine.
-        interval_ns = int(cfg.evaluation_interval_ms * 1e6)
+            return
         if interval_ns > 0:
-            if event.timestamp_ns - last_evaluation_market_ns < interval_ns:
-                continue
-            last_evaluation_market_ns = event.timestamp_ns
+            self.last_evaluation_market_ns = event.timestamp_ns
         else:
-            decision_opportunities += 1
-            if decision_opportunities % cfg.decision_stride != 0:
-                continue
+            self.decision_opportunities += 1
+            if self.decision_opportunities % cfg.decision_stride != 0:
+                return
 
+        snapshots = market.view()
         for direction in (TradeDirection.LONG, TradeDirection.SHORT):
             derived = derive_strategy_context(
-                window.view(),
+                snapshots,
                 direction,
-                tracker,
+                market.tracker,
                 thr,
                 stop_buffer_points=cfg.stop_buffer_points,
             )
-            evaluation = evaluate_day_trading_plan(window.view(), derived.context, thr)
-            result.evaluations += 1
-            setup_id = f"{session_id}:{direction.value}:{event_index}"
+            evaluation = evaluate_day_trading_plan(snapshots, derived.context, thr)
+            self.result.evaluations += 1
+            setup_id = f"{self.session_id}:{direction.value}:{event_index}"
             strategy_accepted = evaluation.accepted
             accepted = strategy_accepted
             duplicate = False
-            checks = {condition.key: condition.passed for condition in evaluation.conditions}
-            messages = {condition.key: condition.message for condition in evaluation.conditions}
-            reasons = [condition.message for condition in evaluation.conditions if not condition.passed]
             for condition in evaluation.conditions:
                 if not condition.passed:
-                    result.rejected_condition_tally[condition.key] = (
-                        result.rejected_condition_tally.get(condition.key, 0) + 1
+                    self.result.rejected_condition_tally[condition.key] = (
+                        self.result.rejected_condition_tally.get(condition.key, 0) + 1
                     )
 
             defended = derived.context.defended_level_price
             if accepted and defended is not None:
                 dedupe_key = (direction.value, str(_dedupe_bucket(defended, cfg)))
-                previous_ts = last_accepted.get(dedupe_key)
+                previous_ts = self.last_accepted.get(dedupe_key)
                 if previous_ts is not None and event.timestamp_ns - previous_ts < cfg.dedupe_seconds * _NS_PER_SECOND:
                     accepted = False
                     duplicate = True
-                    checks["deduplicated_setup"] = False
-                    messages["deduplicated_setup"] = "Duplicate setup inside debounce window"
-                    reasons.append(messages["deduplicated_setup"])
-                    result.duplicate_candidates += 1
-                    result.rejected_condition_tally["deduplicated_setup"] = (
-                        result.rejected_condition_tally.get("deduplicated_setup", 0) + 1
+                    self.result.duplicate_candidates += 1
+                    self.result.rejected_condition_tally["deduplicated_setup"] = (
+                        self.result.rejected_condition_tally.get("deduplicated_setup", 0) + 1
                     )
                 else:
-                    last_accepted[dedupe_key] = event.timestamp_ns
+                    self.last_accepted[dedupe_key] = event.timestamp_ns
 
+            if not accepted and not self.keep_rejected_decisions:
+                continue
+            checks = {condition.key: condition.passed for condition in evaluation.conditions}
+            messages = {condition.key: condition.message for condition in evaluation.conditions}
+            reasons = [condition.message for condition in evaluation.conditions if not condition.passed]
+            if duplicate:
+                checks["deduplicated_setup"] = False
+                messages["deduplicated_setup"] = "Duplicate setup inside debounce window"
+                reasons.append(messages["deduplicated_setup"])
             audit = DecisionAudit(
-                session_id=session_id,
+                session_id=self.session_id,
                 setup_id=setup_id,
-                provenance=provenance,
+                provenance=self.provenance,
                 direction=direction.value,
                 decision_ts_ns=event.timestamp_ns,
                 decision_event_index=event_index,
@@ -645,39 +837,63 @@ def build_episodes(
                 condition_messages=messages,
                 reasons=reasons,
                 context=derived.evidence(),
-                prefix_hash=stream_hasher.copy().hexdigest(),
+                prefix_hash=market.hasher.copy().hexdigest(),
                 source_event_range=(max(1, window.info().first_event_index), event_index),
-                ordering_mode=replay_stats.ordering_mode,
+                ordering_mode=self.result.ordering_mode,
             )
-            decisions.append(audit)
+            self.decisions.append(audit)
             if not accepted:
                 continue
             if defended is None or derived.context.stop_price is None or derived.context.target_price is None:
                 raise RuntimeError("accepted strategy result lacked defended, stop, or target context")
-            result.accepted_candidates += 1
+            self.result.accepted_candidates += 1
             audit.entry_status = "awaiting_next_trade"
-            pending.append(
+            structural_target = derived.context.target_price
+            reference = market.reference
+            decision_reference = reference if reference is not None else structural_target
+            replay_target = widen_target(
+                is_long=direction == TradeDirection.LONG,
+                entry_reference=decision_reference,
+                stop=derived.context.stop_price,
+                structural_target=structural_target,
+                target_reward_risk=cfg.target_reward_risk,
+            )
+            self.pending.append(
                 _Pending(
                     setup_id=setup_id,
                     direction=direction.value,
                     defended_price=defended,
                     stop=derived.context.stop_price,
-                    target=derived.context.target_price,
+                    target=replay_target,
                     decision_ts_ns=event.timestamp_ns,
                     decision_event_index=event_index,
                     start_event_index=audit.source_event_range[0],
                     decision_hash=audit.prefix_hash,
-                    source_hasher=stream_hasher.copy(),
-                    audit_index=len(decisions) - 1,
+                    audit_index=len(self.decisions) - 1,
+                    active_stop=derived.context.stop_price,
                 ),
             )
 
-    _finish_pending_at_session_end(pending, completed, decisions, result, event_index, cfg)
-    _apply_replay_quality(result, completed, replay_stats)
-    result.events = replay_stats.depth_events + replay_stats.trade_events
-    result.same_timestamp_collisions = replay_stats.same_timestamp_collisions
-    result.decisions = tuple(decisions)
-    return result
+    def finish(self, replay_stats: ReplayStats) -> BuildResult:
+        """Resolve session-end state and return the immutable evidence summary."""
+        final_index = self.market.event_index
+        for item in self.pending:
+            if final_index > item.decision_event_index:   # it saw every event after its decision
+                item.last_event_index = final_index
+        _finish_pending_at_session_end(
+            self.pending,
+            self.completed,
+            self.decisions,
+            self.result,
+            final_index,
+            self.cfg,
+            self.market.hasher,
+        )
+        _apply_replay_quality(self.result, self.completed, replay_stats)
+        self.result.events = replay_stats.depth_events + replay_stats.trade_events
+        self.result.same_timestamp_collisions = replay_stats.same_timestamp_collisions
+        self.result.decisions = tuple(self.decisions)
+        return self.result
 
 
 def _advance_pending(
@@ -686,23 +902,27 @@ def _advance_pending(
     decisions: list[DecisionAudit],
     result: BuildResult,
     event: ReplayEvent,
-    event_index: int,
-    canonical: bytes,
-    state: MarketState,
-    window: Sequence[MarketState],
+    market: _SharedReplay,
     cfg: EpisodeConfig,
 ) -> None:
+    """Advance every pending setup on one TRADE event.
+
+    A pending setup changes only on a trade: its entry is attempted on the next trade, and its
+    stop, target and timeout are judged against trade prints. Depth events in between leave it
+    exactly as it was, so the replay loop does not call this for them.
+    """
+    event_index = market.event_index
+    state = market.state
     remaining: list[_Pending] = []
     for item in pending:
-        item.source_hasher.update(canonical)
         item.last_event_index = event_index
         if item.awaiting_entry:
-            if event.kind != "trade" or event_index <= item.decision_event_index:
+            if event_index <= item.decision_event_index:
                 remaining.append(item)
                 continue
             attempt = _attempt_maker_entry if cfg.entry_order_type == "limit" else _attempt_entry
             audit = decisions[item.audit_index]
-            if attempt(item, audit, state, event, event_index, window, cfg):
+            if attempt(item, audit, state, event, event_index, market.view(), cfg):
                 remaining.append(item)
             else:
                 result.entry_rejections += 1
@@ -710,10 +930,8 @@ def _advance_pending(
                     result.maker_entry_unfilled += 1
             continue
 
-        if event.kind != "trade":
-            remaining.append(item)
-            continue
         trade_price = Decimal(str(event.payload["price"]))
+        _advance_dynamic_stop(item, trade_price, cfg)
         resolved = _observe_trade_touch(
             item,
             event.timestamp_ns,
@@ -735,8 +953,27 @@ def _advance_pending(
             decisions,
             result,
             cfg,
+            market.hasher,
         )
     pending[:] = remaining
+
+
+def _advance_dynamic_stop(item: _Pending, market_price: Decimal, cfg: EpisodeConfig) -> None:
+    """Apply the same one-way break-even/trailing policy as PAPER execution."""
+    is_long = item.direction == "long"
+    favorable_points = market_price - item.entry if is_long else item.entry - market_price
+    item.maximum_favorable_points = max(item.maximum_favorable_points, favorable_points)
+    item.active_stop = tighten_dynamic_stop(
+        is_long=is_long,
+        entry=item.entry,
+        current_stop=item.active_stop if item.active_stop is not None else item.stop,
+        maximum_favorable_points=item.maximum_favorable_points,
+        tick_size=cfg.tick_size,
+        break_even_trigger_ticks=cfg.break_even_trigger_ticks,
+        break_even_lock_ticks=cfg.break_even_lock_ticks,
+        trail_activation_ticks=cfg.trail_activation_ticks,
+        trail_distance_ticks=cfg.trail_distance_ticks,
+    )
 
 
 def _attempt_entry(
@@ -885,11 +1122,12 @@ def _observe_trade_touch(
     event_index: int,
     ordering_mode: str,
 ) -> tuple[str, Decimal, int, int] | None:
+    active_stop = item.active_stop if item.active_stop is not None else item.stop
     if ordering_mode == "receive_sequence":
         if timestamp_ns > item.deadline_ns:
             return "timeout_exit", price, timestamp_ns, event_index
         target_touched = price >= item.target if item.direction == "long" else price <= item.target
-        stop_touched = price <= item.stop if item.direction == "long" else price >= item.stop
+        stop_touched = price <= active_stop if item.direction == "long" else price >= active_stop
         if target_touched:
             return "target_first", price, timestamp_ns, event_index
         if stop_touched:
@@ -922,10 +1160,10 @@ def _observe_trade_touch(
     item.last_trade_price = price
     if item.direction == "long":
         item.target_touched = item.target_touched or price >= item.target
-        item.stop_touched = item.stop_touched or price <= item.stop
+        item.stop_touched = item.stop_touched or price <= active_stop
     else:
         item.target_touched = item.target_touched or price <= item.target
-        item.stop_touched = item.stop_touched or price >= item.stop
+        item.stop_touched = item.stop_touched or price >= active_stop
     return None
 
 
@@ -946,6 +1184,7 @@ def _finish_pending_at_session_end(
     result: BuildResult,
     event_index: int,
     cfg: EpisodeConfig,
+    stream_hasher: Any,
 ) -> None:
     for item in pending:
         audit = decisions[item.audit_index]
@@ -966,6 +1205,7 @@ def _finish_pending_at_session_end(
                 decisions,
                 result,
                 cfg,
+                stream_hasher,
             )
             continue
         if item.touch_timestamp_ns is not None and item.touch_timestamp_ns >= item.deadline_ns:
@@ -979,6 +1219,7 @@ def _finish_pending_at_session_end(
                 decisions,
                 result,
                 cfg,
+                stream_hasher,
             )
             continue
         _complete_pending(
@@ -991,6 +1232,7 @@ def _finish_pending_at_session_end(
             decisions,
             result,
             cfg,
+            stream_hasher,
         )
 
 
@@ -1004,6 +1246,7 @@ def _complete_pending(
     decisions: list[DecisionAudit],
     result: BuildResult,
     cfg: EpisodeConfig,
+    stream_hasher: Any,
 ) -> None:
     decisions[item.audit_index].outcome = outcome
     if outcome == "ambiguous":
@@ -1014,8 +1257,15 @@ def _complete_pending(
         exit_reference = None
     else:
         result.completed += 1
-        exit_reference = item.target if outcome == "target_first" else item.stop if outcome == "stop_first" else observed_price
-    completed.append(_make_episode(item, outcome, exit_reference, exit_ts_ns, event_index, result, cfg))
+        exit_reference = (
+            item.target
+            if outcome == "target_first"
+            else (item.active_stop if item.active_stop is not None else item.stop)
+            if outcome == "stop_first"
+            else observed_price
+        )
+    completed.append(
+        _make_episode(item, outcome, exit_reference, exit_ts_ns, event_index, result, cfg, stream_hasher))
 
 
 def _make_episode(
@@ -1026,7 +1276,9 @@ def _make_episode(
     event_index: int,
     result: BuildResult,
     cfg: EpisodeConfig,
+    stream_hasher: Any,
 ) -> BuiltEpisode:
+    """Build the episode record. ``stream_hasher`` has absorbed every event up to this one."""
     risk = _risk_per_contract(item, cfg)
     if exit_reference is None:
         actual_exit = None
@@ -1076,7 +1328,7 @@ def _make_episode(
         builder_version=BUILDER_VERSION,
         source_event_range=(item.start_event_index, item.last_event_index or event_index),
         decision_hash=item.decision_hash,
-        input_hash=item.source_hasher.copy().hexdigest(),
+        input_hash=stream_hasher.copy().hexdigest(),
         ordering_mode=result.ordering_mode,
         ordering_ambiguous=False,
         data_quality_ok=True,
@@ -1130,12 +1382,29 @@ def _apply_replay_quality(
     )
 
 
-def _is_decision_opportunity(event: ReplayEvent, thresholds: OrderFlowThresholds) -> bool:
-    if event.kind == "trade":
-        return True
-    previous = Decimal(str(event.payload.get("previous_size", "0")))
-    current = Decimal(str(event.payload.get("new_size", "0")))
-    return previous < thresholds.large_block_minimum <= current
+# A policy decides on a trade, or on a depth event whose size has just reached its large-block
+# minimum: ``previous < minimum <= new`` (see ``_replay`` and ``_EpisodeRun.observe``).
+# Recorded sizes are text and a session repeats the same few thousand of them, so each distinct
+# text is parsed once. The Decimal is exactly ``Decimal(text)``.
+_SIZE_BY_TEXT: dict[str, Decimal] = {}
+_TEXT_CACHE_LIMIT = 200_000
+
+
+def _parse_size(value: object) -> Decimal:
+    if type(value) is str:
+        known = _SIZE_BY_TEXT.get(value)
+        if known is None:
+            if len(_SIZE_BY_TEXT) >= _TEXT_CACHE_LIMIT:
+                _SIZE_BY_TEXT.clear()
+            known = _SIZE_BY_TEXT[value] = Decimal(value)
+        return known
+    return Decimal(str(value))
+
+
+def _depth_block_sizes(event: ReplayEvent) -> tuple[Decimal, Decimal]:
+    """``(previous_size, new_size)`` of a depth event, as the decision-opportunity rule reads them."""
+    payload = event.payload
+    return _parse_size(payload.get("previous_size", "0")), _parse_size(payload.get("new_size", "0"))
 
 
 def _dedupe_bucket(price: Decimal, cfg: EpisodeConfig) -> Decimal:
@@ -1151,21 +1420,6 @@ def _reference_price(state: MarketState) -> Decimal | None:
     if state.best_bid is not None:
         return state.best_bid
     return state.best_ask
-
-
-# One encoder for every event (json.dumps with these options builds a new one per call). The
-# bytes are identical; they feed the stream hash every decision records.
-_CANONICAL_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), default=str)
-
-
-def _canonical_event_bytes(event: ReplayEvent) -> bytes:
-    payload = {
-        "kind": event.kind,
-        "timestamp_ns": event.timestamp_ns,
-        "receive_sequence": event.receive_sequence,
-        "payload": event.payload,
-    }
-    return (_CANONICAL_ENCODER.encode(payload) + "\n").encode("utf-8")
 
 
 def _source_hashes(session_dir: Path) -> dict[str, str]:
@@ -1207,6 +1461,7 @@ def write_episode_artifacts(
         "entry_rejections": result.entry_rejections,
         "maker_entry_unfilled": result.maker_entry_unfilled,
         "entry_mode": result.entry_mode,
+        "replay_policy": result.replay_policy,
         "completed": result.completed,
         "ambiguous": result.ambiguous,
         "unfinished": result.unfinished,

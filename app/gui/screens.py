@@ -25,6 +25,7 @@ from app.gui.autonomous_view import (
 from app.gui.charts import AggressorBar, ChartPanel, HistoryChart
 from app.gui.view_models import AppSnapshot, Health
 from app.machine_learning.training_progress import BADGE_STATES, TrainingProgressView
+from app.runtime.background_limits import BACKGROUND_CPU_PERCENT
 from app.gui.widgets import (
     Card,
     EvidenceTable,
@@ -84,6 +85,29 @@ def _session_pnl(net_pnl: str) -> str:
         return "—"
     amount = Decimal(net_pnl)
     return f"{'+' if amount >= 0 else '-'}${abs(amount):,.2f}"
+
+
+def _imported_results_text(
+    view: TrainingProgressView | None,
+    *,
+    max_results: int = 15,
+) -> str:
+    """Plain-language imported replay/training state shared by operating tabs."""
+    boundary = "Historical imported-data replay and offline models only — never live market output."
+    if view is None:
+        return boundary + "\nNo imported-data pipeline result has been saved yet."
+    lines = [boundary, f"{view.headline} — {view.detail or f'{view.fraction:.0%}'}"]
+    if view.results:
+        shown = view.results[-max_results:]
+        lines.extend(["Completed results:", *(f"• {result}" for result in shown)])
+        omitted = len(view.results) - len(shown)
+        if omitted:
+            lines.append(f"• …and {omitted} earlier result(s); open Research or Reports for all details.")
+    elif view.state == "running":
+        lines.append("No step has finished yet; this panel updates automatically.")
+    else:
+        lines.append("No completed result was recorded for this run.")
+    return "\n".join(lines)
 
 
 def _heading(title: str, subtitle: str) -> tuple[QLabel, QLabel]:
@@ -236,8 +260,11 @@ class OverviewScreen(Screen):
         self.components.setWordWrap(True)
         self.next_action = _value("overview_next_action")
         self.next_action.setWordWrap(True)
-        footer = Card("System truth and next action", "overview_footer_card")
+        footer = Card("System truth, imported results, and next action", "overview_footer_card")
         footer.body.addWidget(self.components)
+        self.import_results = _value("overview_import_results")
+        self.import_results.setWordWrap(True)
+        footer.body.addWidget(self.import_results)
         footer.body.addWidget(self.next_action)
         layout.addWidget(footer)
 
@@ -305,6 +332,7 @@ class OverviewScreen(Screen):
         drawdown_fraction = float(paper.drawdown_room / paper.starting_balance) if paper.starting_balance else 0.0
         self.drawdown_meter.set_fraction(drawdown_fraction, _money(paper.drawdown_room))
         self.components.setText(" · ".join(f"{component.name.upper()} {_HEALTH_TEXT[component.health]}" for component in snapshot.components) or "No components reporting")
+        self.import_results.setText(_imported_results_text(snapshot.training, max_results=2))
         self.next_action.setText((f"Blocker: {snapshot.blocker}  ·  " if snapshot.blocker else "") + f"Next: {snapshot.next_action}")
 
         self.contract.setText(f"{market.symbol} {market.contract}"); self.last_price.setText(_price(market.last_price))
@@ -335,6 +363,11 @@ class LiveOrderFlowScreen(DashboardScreen):
         aggression = Card("Aggressive volume", "flow_aggression_card"); self.aggressor = AggressorBar("flow_aggressor_bar"); aggression.body.addWidget(self.aggressor); self.content_layout.addWidget(aggression)
         capabilities = Card("Feed capability matrix", "flow_capability_card"); self.capability_table = EvidenceTable(("Measurement", "State", "Why"), "flow_capability_table"); capabilities.body.addWidget(self.capability_table); self.content_layout.addWidget(capabilities)
         checks = Card("Current setup evidence", "flow_checks_card"); self.check_table = EvidenceTable(("State", "Condition", "Observed / required", "Reason"), "flow_check_table"); checks.body.addWidget(self.check_table); self.content_layout.addWidget(checks)
+        imported = Card("Imported data results · historical/offline", "flow_import_results_card")
+        self.import_results = _value("flow_import_results")
+        self.import_results.setWordWrap(True)
+        imported.body.addWidget(self.import_results)
+        self.content_layout.addWidget(imported)
 
     def render(self, snapshot: AppSnapshot) -> None:
         market = snapshot.market
@@ -342,6 +375,7 @@ class LiveOrderFlowScreen(DashboardScreen):
         self.price_chart.set_history(market.history); self.cvd_chart.set_history(market.history); self.aggressor.set_values(market.buy_volume, market.sell_volume)
         self.capability_table.set_rows(tuple((name, capability.value.upper(), reason) for name, capability, reason in snapshot.capabilities))
         self.check_table.set_rows(tuple(("PASS" if check.passed else "FAIL", check.name, f"{check.observed} / {check.threshold}", check.reason) for check in snapshot.paper.setup_checks))
+        self.import_results.setText(_imported_results_text(snapshot.training))
         lines = [f"Bid {_price(market.best_bid)}   Ask {_price(market.best_ask)}   Spread {_price(market.spread)}   Mid {_price(market.mid_price)}", f"CVD {market.cumulative_delta if market.cumulative_delta is not None else '—'}   Aggressive buys {market.buy_volume if market.buy_volume is not None else '—'}   Aggressive sells {market.sell_volume if market.sell_volume is not None else '—'}", f"Tape rate {market.event_rate_per_second:,.0f} events/s   {market.provenance_text}", "", "Feed capabilities (a measurement is never shown as more than it is):"]
         lines += [f"  • {name}: {capability.value.upper()} — {reason}" for name, capability, reason in snapshot.capabilities] or ["  • not yet probed"]
         lines += ["", "Setup checks:"] + ([f"  [{'PASS' if check.passed else 'FAIL'}] {check.name}: {check.reason or f'observed {check.observed} vs {check.threshold}'}" for check in snapshot.paper.setup_checks] or ["  no setup evaluated yet"])
@@ -360,6 +394,11 @@ class PaperTradingScreen(DashboardScreen):
         funnel = Card("Evaluation funnel and causal integrity", "paper_funnel_card"); self.funnel_text = _value("paper_funnel_text"); self.funnel_text.setWordWrap(True); funnel.body.addWidget(self.funnel_text); self.content_layout.addWidget(funnel)
         evidence = Card("Condition evidence", "paper_evidence_card"); self.evidence = EvidenceTable(("Condition", "Pass", "Fail", "Latest evidence"), "paper_evidence_table"); evidence.body.addWidget(self.evidence); self.content_layout.addWidget(evidence)
         recent = Card("Closed simulated trades", "paper_trades_card"); self.trade_table = EvidenceTable(("Time (UTC)", "Direction", "Qty", "Entry", "Exit", "Net P&L", "Reason"), "paper_trade_table"); recent.body.addWidget(self.trade_table); self.content_layout.addWidget(recent)
+        imported = Card("Imported data results · historical/offline", "paper_import_results_card")
+        self.import_results = _value("paper_import_results")
+        self.import_results.setWordWrap(True)
+        imported.body.addWidget(self.import_results)
+        self.content_layout.addWidget(imported)
 
     def render(self, snapshot: AppSnapshot) -> None:
         paper = snapshot.paper
@@ -374,6 +413,7 @@ class PaperTradingScreen(DashboardScreen):
         self.funnel_text.setText(f"{paper.evaluations} evaluated  →  {paper.candidates} qualified  →  {paper.risk_rejected} blocked by risk  →  {paper.trades} closed" + (f"\nBlocked by:  {blocked_by}" if blocked_by else "") + f"\nAnalysis window {paper.window_span_seconds:.0f}s · causality gaps {paper.causality_breaks} · analysis skips {paper.analysis_events_skipped:,}\n{paper.empty_reason}")
         self.evidence.set_rows(tuple((name, f"{passes:,}", f"{failures:,}", evidence) for name, passes, failures, evidence in paper.condition_stats))
         self.trade_table.set_rows(tuple((row.opened_at, row.direction + (" [FIXTURE]" if row.is_synthetic_fixture else ""), str(row.contracts), row.entry, row.exit, row.net_pnl, row.close_reason) for row in paper.recent_trades))
+        self.import_results.setText(_imported_results_text(snapshot.training))
         lines = [f"Mode: {paper.mode}   Profile: {paper.profile_name}", f"Balance {_money(paper.balance)} (start {_money(paper.starting_balance)})   Target {_money(paper.profit_target)} — {paper.target_progress:.0%}", f"Drawdown room {_money(paper.drawdown_room)}   Net P&L {_money(paper.net_pnl)}", f"Trades {paper.trades}   Wins {paper.wins}   Losses {paper.losses}", "", "Position:", *[f"  {line}" for line in position_lines], "", f"Analysis window: {paper.window_span_seconds:.0f}s of market time"]
         if paper.causality_breaks: lines.append(f"CAUSALITY: {paper.causality_breaks} gap(s), {paper.analysis_events_skipped:,} event(s) skipped for analysis - entries blocked until re-warmed")
         if paper.condition_stats: lines += ["", "Condition evidence (worst failures first):", *[f"  {name}: {passes:,} pass / {failures:,} fail — {evidence}" for name, passes, failures, evidence in paper.condition_stats[:8]]]
@@ -403,7 +443,12 @@ class SessionsReplayScreen(DashboardScreen):
     def render(self, snapshot: AppSnapshot) -> None:
         capture = snapshot.capture
         self.session.set_value(capture.session_id or "none"); self.drops.set_value(f"{capture.current_session_drops:,}", "current segment"); self.recording.set_status("RECORDING" if capture.recording else "NOT RECORDING", "ok" if capture.recording else "neutral")
-        self.catalog_summary.setText(f"{snapshot.sessions_total:,} recorded session(s); showing newest {len(snapshot.sessions)} (newest first)." if snapshot.sessions_total else "No recorded sessions found yet.")
+        imported = sum("__databento" in session.session_id for session in snapshot.sessions)
+        self.catalog_summary.setText(
+            f"{snapshot.sessions_total:,} recorded session(s); showing {len(snapshot.sessions)}. "
+            f"{imported} Databento import(s) are pinned first, followed by newest captures."
+            if snapshot.sessions_total else "No recorded sessions found yet."
+        )
         self.catalog_table.set_rows(tuple((s.session_id, s.started_at, s.regime or "—", s.volatility.capitalize() or "—", s.provenance, s.status, f"{s.depth_updates:,}", f"{s.market_trades:,}", f"{s.paper_trades:,}", _session_pnl(s.net_pnl)) for s in snapshot.sessions))
         regime_known = sum(bucket.sessions for bucket in snapshot.volatility_buckets if bucket.label != "unknown")
         if not snapshot.sessions_total:
@@ -446,7 +491,7 @@ class ResearchHealthScreen(DashboardScreen):
         research, model, profitability = snapshot.research, snapshot.model, snapshot.profitability
         self._render_training(snapshot.training)
         self.pipeline_table.set_rows(tuple((stage.label, stage.status.upper(), stage.detail or stage.blocker, stage.next_action) for stage in snapshot.pipeline.stages))
-        self.canonical.set_value(str(research.canonical_trades), "source of truth"); self.experimental.set_value(str(research.experimental_trades), "never merged into canonical"); self.days.set_value(str(research.independent_days), f"{research.unique_setups} unique setups"); self.workers.set_value(f"{research.active_workers}/{research.requested_workers}", research.throttle_reason or research.state)
+        self.canonical.set_value(str(research.canonical_trades), "source of truth"); self.experimental.set_value(str(research.experimental_trades), "never merged into canonical"); self.days.set_value(str(research.independent_days), f"{research.unique_setups} unique setups"); self.workers.set_value(f"{research.active_workers}/{research.requested_workers}", (research.throttle_reason or research.state) + f" · CPU ceiling {BACKGROUND_CPU_PERCENT}%")
         self.model_table.set_rows((
             ("Registry", model.registry_state, model.artifact_id or "no challenger registered"),
             ("Validation", model.validation_state, model.validation_detail),
@@ -695,6 +740,7 @@ class AutonomousIntelligenceScreen(DashboardScreen):
         # Drive reads only from the timer (interval > 0). It cannot fire during a
         # single synchronous processEvents(), so offscreen captures stay
         # deterministic while the live app refreshes off-thread.
+        self._reader.request()
         self._timer.start(self.REFRESH_MS)
 
     def hideEvent(self, event: object) -> None:  # noqa: N802 - Qt API
@@ -796,6 +842,7 @@ class ReportsScreen(DashboardScreen):
         super().showEvent(event)  # type: ignore[arg-type]
         # Timer-only refresh keeps offscreen captures deterministic (see the
         # Autonomous screen) while the live app reads reports off-thread.
+        self._reader.request()
         self._timer.start(self.REFRESH_MS)
 
     def hideEvent(self, event: object) -> None:  # noqa: N802 - Qt API

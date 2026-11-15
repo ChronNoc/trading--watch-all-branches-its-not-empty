@@ -46,6 +46,7 @@ from app.research.auto_research import (
     SessionRef,
     canonical_candidate,
     default_evaluator,
+    default_evaluator_many,
     detect_hardware,
     research_pair_key,
     resolve_worker_count,
@@ -76,6 +77,38 @@ DEFAULT_CANDIDATES: tuple[CandidateConfig, ...] = (
     CandidateConfig(large_block_minimum=Decimal("40"),
                     absorption_volume_minimum=Decimal("150"), label="exp_blocks_40_150"),
 )
+
+
+def current_paper_candidates() -> tuple[CandidateConfig, ...]:
+    """Return an explainable entry grid using the saved PAPER exit policy.
+
+    The canonical research grid above remains stable for historical evidence.
+    Automatic post-import research uses this grid so its replay profile, 2R
+    target, break-even, trailing stop, and timeout cannot drift away from PAPER.
+    Only entry-threshold dimensions vary between experimental candidates.
+    """
+    from app.research.build_orchestrator import _episode_config
+
+    config = _episode_config()
+    shared = {
+        "stop_buffer_points": config.stop_buffer_points,
+        "fixed_slippage_ticks": config.fixed_slippage_ticks,
+        "decision_stride": config.decision_stride,
+        "timeout_seconds": config.timeout_seconds,
+        "strategy_profile": config.strategy_profile,
+        "target_reward_risk": config.target_reward_risk,
+        "break_even_trigger_ticks": config.break_even_trigger_ticks,
+        "break_even_lock_ticks": config.break_even_lock_ticks,
+        "trail_activation_ticks": config.trail_activation_ticks,
+        "trail_distance_ticks": config.trail_distance_ticks,
+    }
+    return (
+        CandidateConfig(**shared, label="paper_parity", is_canonical=True),
+        CandidateConfig(**{**shared, "strategy_profile": "research_balanced"}, label="entry_balanced"),
+        CandidateConfig(**{**shared, "strategy_profile": "research_selective"}, label="entry_selective"),
+        CandidateConfig(**{**shared, "strategy_profile": "research_tape_confirmed"}, label="entry_tape_confirmed"),
+        CandidateConfig(**{**shared, "strategy_profile": "research_reload_strict"}, label="entry_reload_strict"),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +156,59 @@ def run_research_job(job: ResearchJob) -> JobResult:
     except Exception as exc:  # noqa: BLE001 - a bad session must not kill the pool
         return JobResult(job.key, job.session_id, job.candidate.config_hash, job.candidate.is_canonical,
                          (), os.getpid(), error=f"{type(exc).__name__}: {exc}")
+
+
+def run_research_session_jobs(jobs: tuple[ResearchJob, ...]) -> tuple[JobResult, ...]:
+    """Evaluate every candidate for one session from one physical event stream."""
+    if not jobs:
+        return ()
+    first = jobs[0]
+    if any(
+        (job.session_id, job.session_dir, job.provenance, job.source_signature)
+        != (first.session_id, first.session_dir, first.provenance, first.source_signature)
+        for job in jobs[1:]
+    ):
+        raise ValueError("session research batch mixed different source sessions")
+    session = SessionRef(first.session_id, Path(first.session_dir), first.provenance)
+    try:
+        setup_groups = default_evaluator_many(session, tuple(job.candidate for job in jobs))
+        return tuple(
+            JobResult(
+                job.key,
+                job.session_id,
+                job.candidate.config_hash,
+                job.candidate.is_canonical,
+                tuple(setups),
+                os.getpid(),
+            )
+            for job, setups in zip(jobs, setup_groups)
+        )
+    except Exception as exc:  # noqa: BLE001 - one bad session must not kill the pool
+        error = f"{type(exc).__name__}: {exc}"
+        return tuple(
+            JobResult(
+                job.key,
+                job.session_id,
+                job.candidate.config_hash,
+                job.candidate.is_canonical,
+                (),
+                os.getpid(),
+                error=error,
+            )
+            for job in jobs
+        )
+
+
+def session_batches(jobs: Sequence[ResearchJob]) -> tuple[tuple[ResearchJob, ...], ...]:
+    """Group jobs one batch per session, so its candidates share one replay of the event stream."""
+    grouped: dict[tuple[str, str, str, str], list[ResearchJob]] = {}
+    for job in jobs:
+        key = (job.session_id, job.session_dir, job.provenance, job.source_signature)
+        grouped.setdefault(key, []).append(job)
+    return tuple(
+        tuple(sorted(group, key=lambda item: item.candidate.config_hash))
+        for _, group in sorted(grouped.items())
+    )
 
 
 @dataclass(slots=True)
@@ -257,6 +343,7 @@ class ResearchService:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_result: ResearchResult | None = None
+        self._aggregate_stamp: tuple[tuple[int, int], ...] | None = None
         # (session_id -> ((name, size, mtime_ns)..., signature)) so finalized
         # parquets are hashed once, not on every poll.
         self._signature_cache: dict[str, tuple[tuple, str]] = {}
@@ -295,7 +382,11 @@ class ResearchService:
         self._signature_cache[session.session_id] = (stamp, signature)
         return signature
 
-    def discover_jobs(self, checkpoint: ResearchCheckpoint) -> list[ResearchJob]:
+    def discover_jobs(
+        self,
+        checkpoint: ResearchCheckpoint,
+        session_ids: frozenset[str] | None = None,
+    ) -> list[ResearchJob]:
         """Return uncompleted (session, candidate) jobs; never include active sessions.
 
         Jobs that exhausted their retry budget stay parked (visible in
@@ -305,17 +396,42 @@ class ResearchService:
 
         exhausted = self._exhausted_retry_keys()
         catalog = build_catalog(self.raw_root)
+        # A job whose result file was written is finished even if its checkpoint mark was lost.
+        persisted = {path.stem for path in (self.state_dir / "job_results").glob("*.json")}
+        # Imported days the import pipeline has been asked to process are replayed by it ONCE for
+        # everything they need; this general loop leaves them alone instead of replaying them again.
+        owned = set() if session_ids is not None else self._sessions_owned_by_import_pipeline()
         jobs: list[ResearchJob] = []
         for entry in sorted(catalog, key=lambda e: e.session_id):
+            if session_ids is not None and entry.session_id not in session_ids:
+                continue
+            if entry.session_id in owned:
+                continue
             if entry.active or not entry.finalized or not entry.eligible_for_order_flow_replay:
                 continue
             session = SessionRef(entry.session_id, entry.manifest_path.parent, entry.provenance)
             signature = self._signature_fn(session)
             for candidate in sorted(self.candidates, key=lambda c: (not c.is_canonical, c.config_hash)):
                 job = ResearchJob(entry.session_id, str(session.session_dir), entry.provenance, candidate, signature)
-                if not checkpoint.is_done(job.key) and job.key not in exhausted:
+                if not checkpoint.is_done(job.key) and job.key not in persisted and job.key not in exhausted:
                     jobs.append(job)
         return jobs
+
+    def _sessions_owned_by_import_pipeline(self) -> set[str]:
+        """Session ids in the import pipeline's waiting or running requests (beside the same state)."""
+        from app.research.import_pipeline import is_request_file
+
+        owned: set[str] = set()
+        for folder in ("import_pipeline_queue", "import_pipeline_inflight"):
+            for path in (self.state_dir / folder).glob("request_*.json"):
+                if not is_request_file(path):
+                    continue
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                    owned.update(str(item) for item in payload.get("session_ids", ()))
+                except (OSError, ValueError, AttributeError, TypeError):
+                    continue
+        return owned
 
     def _load_checkpoint(self) -> ResearchCheckpoint:
         """Load the checkpoint, quarantining (not deleting) a corrupt file."""
@@ -354,7 +470,14 @@ class ResearchService:
 
     # -- one batch -------------------------------------------------------------
 
-    def run_batch(self, *, use_processes: bool = True, executor: ProcessPoolExecutor | None = None) -> ResearchResult:
+    def run_batch(
+        self,
+        *,
+        use_processes: bool = True,
+        executor: ProcessPoolExecutor | None = None,
+        session_ids: frozenset[str] | None = None,
+        progress: object | None = None,
+    ) -> ResearchResult:
         """Run all pending jobs once and return the aggregate integrity result.
 
         Honours pause and receiver-priority throttling (re-checked WHILE the batch
@@ -378,19 +501,19 @@ class ResearchService:
                          throttle_reason=self._throttle_reason(requested, workers))
             return self._cached_aggregate()
 
-        checkpoint = self._load_checkpoint()
-        recovered = self.claims.recover_stale(checkpoint.completed)
-        if recovered:
-            self._update(last_error=f"recovered {recovered} stale claim(s) from a crashed worker")
-        jobs = self.discover_jobs(checkpoint)
+        checkpoint, jobs, claimed = self._claim_pending(session_ids)
         self._update(
             state=STATE_RUNNING, requested_workers=requested, active_workers=0,
             queued_jobs=len(jobs), running_jobs=0, throttle_reason=self._throttle_reason(requested, workers),
         )
-
-        claimed = [job for job in jobs if self.claims.try_claim(job.key)]
         if not claimed:
-            aggregate = self._aggregate_persisted(checkpoint)
+            # Nothing to run. Re-reading every saved result and rewriting every ledger is only
+            # needed when a result or an episode file changed since the last time; otherwise this
+            # idle cycle (every minute, inside the recording backend) does no disk work at all.
+            if self._last_result is not None and self._results_stamp() == self._aggregate_stamp:
+                aggregate = self._last_result
+            else:
+                aggregate = self._aggregate_persisted(checkpoint)
             self._update(
                 state=STATE_IDLE, active_workers=0, queued_jobs=0, running_jobs=0,
                 last_checkpoint_keys=len(checkpoint.completed),
@@ -399,6 +522,13 @@ class ResearchService:
 
         execution_workers = workers if use_processes and workers > 1 else 1
         active = min(execution_workers, len(claimed))
+        if progress is not None and hasattr(progress, "plan_sessions"):
+            progress.plan_sessions(  # type: ignore[attr-defined]
+                [
+                    (f"{job.candidate.label} · {job.session_id}", 1)
+                    for job in claimed
+                ]
+            )
         self._update(
             active_workers=active,
             queued_jobs=max(0, len(claimed) - active),
@@ -407,29 +537,71 @@ class ResearchService:
 
         results: list[JobResult] = []
         cancelled: list[ResearchJob] = []
+        completed_before = self._status.completed_jobs
+        failed_before = self._status.failed_jobs
+        completed = 0
+        failed = 0
+
+        def commit(result: JobResult) -> None:
+            """Durably publish one finished job before any other job completes."""
+            nonlocal completed, failed
+            if self._commit_result(checkpoint, result):
+                completed += 1
+            else:
+                failed += 1
+
         if use_processes and workers > 1:
             owns = executor is None
             # Each worker: one compute thread, below-normal priority (the recording comes first).
             pool = executor or ProcessPoolExecutor(max_workers=workers, initializer=research_worker_initializer)
             try:
-                futures = {pool.submit(run_research_job, job): job for job in claimed}
+                futures = {pool.submit(run_research_session_jobs, batch): batch
+                           for batch in session_batches(claimed)}
                 pending = set(futures)
                 while pending:
-                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    done, pending = wait(pending, timeout=30.0, return_when=FIRST_COMPLETED)
+                    for future in pending:      # a day of history replays for longer than a claim's lease
+                        self.keep_claims_alive(futures[future])
+                    if not done and progress is not None and hasattr(progress, "heartbeat"):
+                        progress.heartbeat()  # type: ignore[attr-defined]
                     for future in done:
-                        results.append(future.result())
-                        self.claims.heartbeat(futures[future].key)
+                        batch = futures[future]
+                        batch_results = future.result()
+                        for result, job in zip(batch_results, batch):
+                            results.append(result)
+                            self.claims.heartbeat(job.key)
+                            commit(result)
+                            if progress is not None and hasattr(progress, "begin_session"):
+                                progress.begin_session(  # type: ignore[attr-defined]
+                                    f"{job.candidate.label} · {job.session_id}",
+                                    len(results) - 1,
+                                )
+                            if progress is not None and hasattr(progress, "events"):
+                                progress.events(1)  # type: ignore[attr-defined]
+                        aggregate_now = self._aggregate_persisted(checkpoint)
+                        self._update(
+                            canonical_trades=aggregate_now.canonical_trades,
+                            experimental_trades=aggregate_now.experimental_trades,
+                            unique_setups=aggregate_now.unique_underlying_setups,
+                            raw_candidate_trades=aggregate_now.raw_candidate_trades,
+                            duplicate_overlap=aggregate_now.duplicate_overlap,
+                            independent_days=aggregate_now.independent_trading_days,
+                            completed_jobs=completed_before + completed,
+                            failed_jobs=failed_before + failed,
+                            last_checkpoint_keys=len(checkpoint.completed),
+                        )
                     active = min(execution_workers, len(pending))
+                    remaining_jobs = sum(len(futures[future]) for future in pending)
                     self._update(
                         active_workers=active,
-                        queued_jobs=max(0, len(pending) - active),
+                        queued_jobs=max(0, remaining_jobs - active),
                         running_jobs=active,
                     )
                     # Mid-batch receiver check: new event loss cancels remaining work.
                     if self._apply_throttle(workers) <= 0:
                         for future in pending:
                             if future.cancel():
-                                cancelled.append(futures[future])
+                                cancelled.extend(futures[future])
                         pending = {f for f in pending if not f.cancelled()}
                         self._update(state=STATE_THROTTLED,
                                      throttle_reason="Batch interrupted: receiver reported new event loss.")
@@ -441,7 +613,16 @@ class ResearchService:
                 if self._apply_throttle(workers) <= 0 or self._pause_event.is_set():
                     cancelled.append(job)
                     continue
-                results.append(run_research_job(job))
+                result = run_research_job(job)
+                results.append(result)
+                commit(result)
+                if progress is not None and hasattr(progress, "begin_session"):
+                    progress.begin_session(  # type: ignore[attr-defined]
+                        f"{job.candidate.label} · {job.session_id}",
+                        len(results) - 1,
+                    )
+                if progress is not None and hasattr(progress, "events"):
+                    progress.events(1)  # type: ignore[attr-defined]
                 remaining = len(claimed) - index - 1
                 active = min(execution_workers, remaining)
                 self._update(
@@ -452,39 +633,90 @@ class ResearchService:
 
         for job in cancelled:
             self.claims.release(job.key)  # cancelled work retries next cycle
-
-        completed = 0
-        failed = 0
-        for result in results:
-            if result.error:
-                failed += 1
-                self._record_retry(result.key, result.error)
-                self.claims.release(result.key)  # allow retry
-                continue
-            try:
-                self._persist_result_setups((result,))
-            except OSError as exc:
-                failed += 1
-                self._record_retry(
-                    result.key,
-                    f"{type(exc).__name__}: failed to persist result evidence: {exc}",
-                )
-                self.claims.release(result.key)  # allow retry
-                continue
-            checkpoint.mark(result.key)
-            completed += 1
-        checkpoint.save(self.checkpoint_path)
         self.claims.recover_stale(checkpoint.completed)  # clean up successful claims
 
         aggregate = self._aggregate_persisted(checkpoint)
         final_state = STATE_THROTTLED if cancelled else STATE_IDLE
         self._update(
             state=final_state, active_workers=0, queued_jobs=len(cancelled), running_jobs=0,
-            completed_jobs=self._status.completed_jobs + completed,
-            failed_jobs=self._status.failed_jobs + failed,
+            completed_jobs=completed_before + completed,
+            failed_jobs=failed_before + failed,
             last_checkpoint_keys=len(checkpoint.completed),
         )
         return aggregate
+
+    # -- the pieces of a batch (also used by the import pipeline's shared worker pool) ----------
+
+    def _claim_pending(
+        self, session_ids: frozenset[str] | None,
+    ) -> tuple[ResearchCheckpoint, list[ResearchJob], list[ResearchJob]]:
+        """Load the checkpoint, recover crashed workers' claims, discover and claim pending jobs."""
+        checkpoint = self._load_checkpoint()
+        recovered = self.claims.recover_stale(checkpoint.completed)
+        if recovered:
+            self._update(last_error=f"recovered {recovered} stale claim(s) from a crashed worker")
+        jobs = self.discover_jobs(checkpoint, session_ids=session_ids)
+        claimed = [job for job in jobs if self.claims.try_claim(job.key)]
+        return checkpoint, jobs, claimed
+
+    def _commit_result(self, checkpoint: ResearchCheckpoint, result: JobResult) -> bool:
+        """Durably publish one finished job and release its claim; False when it failed."""
+        if result.error:
+            self._record_retry(result.key, result.error)
+            self.claims.release(result.key)
+            return False
+        try:
+            self._persist_result_setups((result,))
+            checkpoint.mark(result.key)
+            checkpoint.save(self.checkpoint_path)
+        except OSError as exc:
+            self._record_retry(
+                result.key,
+                f"{type(exc).__name__}: failed to persist result evidence: {exc}",
+            )
+            self.claims.release(result.key)
+            return False
+        self.claims.release(result.key)
+        return True
+
+    def claim_session_batches(
+        self, session_ids: frozenset[str] | None = None,
+    ) -> tuple[ResearchCheckpoint, tuple[tuple[ResearchJob, ...], ...]]:
+        """Claim every pending job and return them one batch per session.
+
+        For a caller that runs the batches itself (``run_research_session_jobs`` in its own worker
+        pool) and reports each back with ``commit_session_batch``. Jobs another runner holds are
+        left to it.
+        """
+        checkpoint, _jobs, claimed = self._claim_pending(session_ids)
+        return checkpoint, session_batches(claimed)
+
+    def commit_session_batch(
+        self,
+        checkpoint: ResearchCheckpoint,
+        batch: Sequence[ResearchJob],
+        results: Sequence[JobResult] | None,
+    ) -> int:
+        """Publish one finished batch (``results=None``: it never ran, so its jobs are given back).
+
+        Returns how many of its jobs completed. Failed jobs are recorded with their retry count
+        and stay pending.
+        """
+        if results is None:
+            for job in batch:
+                self.claims.release(job.key)
+            return 0
+        return sum(self._commit_result(checkpoint, result) for result in results)
+
+    def keep_claims_alive(self, batch: Sequence[ResearchJob]) -> None:
+        """Refresh the leases of a batch that is still running, so it is not taken for crashed."""
+        for job in batch:
+            self.claims.heartbeat(job.key)
+
+    def aggregate_persisted(self, checkpoint: ResearchCheckpoint) -> ResearchResult:
+        """Aggregate every persisted result and rewrite the ledgers (after a caller's own batches)."""
+        self.claims.recover_stale(checkpoint.completed)   # clean up successful claims
+        return self._aggregate_persisted(checkpoint)
 
     def _record_retry(self, key: str, error: str) -> None:
         """Persist error and retry count for a failed job (visible, not silent)."""
@@ -546,7 +778,26 @@ class ResearchService:
 
     def _aggregate_persisted(self, checkpoint: ResearchCheckpoint) -> ResearchResult:
         """Aggregate over ALL persisted results so totals survive empty cycles."""
-        return self._aggregate(self.load_persisted_results(), checkpoint)
+        stamp = self._results_stamp()       # taken first: a result written meanwhile counts as a change
+        aggregate = self._aggregate(self.load_persisted_results(), checkpoint)
+        self._aggregate_stamp = stamp
+        return aggregate
+
+    def _results_stamp(self) -> tuple[tuple[int, int], ...]:
+        """Count and newest change of the files an aggregate is built from (results and episodes)."""
+        stamps = []
+        for folder, suffix in ((self.state_dir / "job_results", ".json"), (self.processed_root, ".episodes.jsonl")):
+            count = newest = 0
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.name.endswith(suffix):
+                            count += 1
+                            newest = max(newest, entry.stat().st_mtime_ns)
+            except OSError:
+                pass
+            stamps.append((count, newest))
+        return tuple(stamps)
 
     def _cached_aggregate(self) -> ResearchResult:
         """Return the last aggregate without touching the disk.

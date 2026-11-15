@@ -386,6 +386,24 @@ def test_catalog_survives_a_damaged_or_missing_volatility_cache(tmp_path: Path) 
         assert {bucket.label: bucket.sessions for bucket in buckets}[LABEL_UNKNOWN] == 1
 
 
+def test_catalog_pins_databento_imports_ahead_of_the_display_limit(tmp_path: Path) -> None:
+    """Bought historical days stay visible even when newer live fragments exist."""
+    raw = tmp_path / "data" / "raw"
+    _write_session(raw, "2026-11-02", _manifest(
+        "session_20261102T143000Z__databento",
+        "2026-11-02T14:30:00+00:00", "2026-11-02T21:50:00+00:00", 5))
+    _write_session(raw, "2026-11-13", _manifest(
+        "session_20261113T200000Z",
+        "2026-11-13T20:00:00+00:00", "2026-11-13T20:01:00+00:00", 5))
+
+    rows, total, _ = _source(
+        tmp_path, raw, tmp_path / "missing-volatility.json",
+    )._build_sessions(limit=1)
+
+    assert total == 2
+    assert [row.session_id for row in rows] == ["session_20261102T143000Z__databento"]
+
+
 def test_a_failing_volatility_lookup_degrades_only_the_column_not_the_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

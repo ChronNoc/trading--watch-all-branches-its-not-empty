@@ -43,7 +43,38 @@ def test_progress_is_events_replayed_over_every_size(tmp_path: Path) -> None:
     # size 1 of 2, 300 of 1000 events: 0.3 x 0.97 of the first half
     assert view.fraction == pytest.approx(0.3 * 0.97 / 2)
     assert view.headline == "Model 1 of 2 (12-tick target / 8-tick stop) - building data: session 1 of 2"
-    assert view.detail.startswith("15% - about ") and view.detail.endswith("min left")
+    assert view.detail.startswith("15% - about ") and " min left · ETA " in view.detail
+
+
+def test_progress_includes_a_local_clock_finish_time(tmp_path: Path) -> None:
+    clock = Clock()
+    path = tmp_path / "training_progress.json"
+    run_halfway(path, clock)
+
+    view = read_training_progress(path, now=clock.now)
+
+    assert view is not None
+    eta = view.detail.rsplit(" · ETA ", 1)[1]
+    assert len(eta) == 5 and eta[2] == ":"
+
+
+def test_progress_mirrors_incremental_results_for_the_reports_tab(tmp_path: Path) -> None:
+    clock = Clock()
+    path = tmp_path / "training_progress.json"
+    report = tmp_path / "reports" / "import_pipeline" / "current.md"
+    progress = TrainingProgress(path, clock=clock, mirror_path=report)
+    progress.plan(2)
+    progress.begin_candidate("entry research")
+    progress.end_candidate("5 days replayed; 18 setups")
+
+    running = report.read_text(encoding="utf-8")
+    assert "Status: running" in running
+    assert "entry research: 5 days replayed; 18 setups" in running
+
+    progress.finish("all pipelines finished")
+    finished = report.read_text(encoding="utf-8")
+    assert "Status: finished" in finished
+    assert "Message: all pipelines finished" in finished
 
 
 def test_frequent_reports_are_written_at_most_about_once_a_second(tmp_path: Path) -> None:
@@ -171,6 +202,28 @@ def test_the_research_page_shows_the_bar_badge_and_results(qtbot, view, badge: s
         assert ("Finished — 12/8: beats" in screen.training_results.text()) is bool(view.results)
 
 
+def test_imported_results_are_visible_on_the_first_three_tabs(qtbot) -> None:
+    from app.gui.screens import LiveOrderFlowScreen, OverviewScreen, PaperTradingScreen
+    from app.gui.view_models import AppSnapshot
+
+    view = TrainingProgressView(
+        "running",
+        0.2,
+        "Automatic pipeline step 3 of 15",
+        "20% - about 30 min left",
+        ("Replay labels · imported day: 4 accepted, 4 completed",),
+    )
+    snapshot = AppSnapshot(training=view)
+    screens = (OverviewScreen(), LiveOrderFlowScreen(), PaperTradingScreen())
+    for screen in screens:
+        qtbot.addWidget(screen)
+        screen.render(snapshot)
+        text = screen.import_results.text()
+        assert "Historical imported-data replay" in text
+        assert "step 3 of 15" in text
+        assert "4 accepted, 4 completed" in text
+
+
 def test_a_refused_write_never_stops_the_run(tmp_path: Path, monkeypatch) -> None:
     """2026-11-10: Windows refused to replace the file while the GUI read it; that error failed
     two training sizes. Reporting must never raise."""
@@ -208,6 +261,52 @@ def test_a_size_beyond_the_plan_grows_the_total(tmp_path: Path) -> None:
     progress.begin_candidate("b")
     view = read_training_progress(path, now=clock.now)
     assert view.headline.startswith("Model 2 of 2")
+
+
+def test_heartbeat_keeps_a_long_stage_alive_without_moving_it(tmp_path: Path) -> None:
+    clock = Clock()
+    path = tmp_path / "training_progress.json"
+    progress = TrainingProgress(path, clock=clock)
+    progress.plan(1)
+    progress.begin_candidate("long research")
+    before = json.loads(path.read_text(encoding="utf-8"))
+
+    clock.now += 120
+    progress.heartbeat()
+    after = json.loads(path.read_text(encoding="utf-8"))
+
+    assert after["updated_at"] == clock.now
+    assert after["candidate_index"] == before["candidate_index"]
+    assert after["events_done"] == before["events_done"]
+
+
+def test_a_run_can_state_its_own_headline_and_overall_progress(tmp_path: Path) -> None:
+    """The import pipeline replays many sessions side by side: it reports its own share done."""
+    clock = Clock()
+    path = tmp_path / "training_progress.json"
+    report = tmp_path / "reports" / "import_pipeline" / "current.md"
+    progress = TrainingProgress(path, clock=clock, mirror_path=report)
+
+    progress.overall("Step 1 - replaying 5 imported day(s): 6 of 15 jobs done, 10 at a time", 0.36)
+    progress.note_result("labels · day one", "built; 4 accepted, 4 completed")
+    clock.now += 600
+    progress.heartbeat()
+    view = read_training_progress(path, now=clock.now)
+
+    assert view is not None and view.state == "running"
+    assert view.fraction == pytest.approx(0.36)
+    assert view.headline == "Step 1 - replaying 5 imported day(s): 6 of 15 jobs done, 10 at a time"
+    assert view.detail.startswith("36% - about 17 min left")
+    assert view.results == ("labels · day one: built; 4 accepted, 4 completed",)
+    mirror = report.read_text(encoding="utf-8")
+    assert "- Now: Step 1 - replaying 5 imported day(s)" in mirror and "- Done: 36%" in mirror
+    assert "Current step" not in mirror
+
+    progress.overall("anything", 7.0)                    # never beyond the whole run
+    assert read_training_progress(path, now=clock.now).fraction == 1.0
+    progress.finish("all done")
+    view = read_training_progress(path, now=clock.now)
+    assert (view.state, view.fraction, view.headline) == ("finished", 1.0, "Training finished")
 
 
 def test_the_gui_keeps_the_last_reading_when_a_read_is_caught_mid_replace(tmp_path: Path, monkeypatch) -> None:

@@ -51,6 +51,8 @@ FEATURE_COLUMNS: tuple[str, ...] = (
     "stop_distance",
     "target_distance",
 )
+_STOP_DISTANCE_INDEX = FEATURE_COLUMNS.index("stop_distance")
+_TARGET_DISTANCE_INDEX = FEATURE_COLUMNS.index("target_distance")
 
 _FEATURE_FORMULAS: tuple[str, ...] = (
     "last-book bid-size-minus-ask-size over total-size, top 10 levels per side",
@@ -89,6 +91,18 @@ class FeatureVector:
     def as_record(self) -> dict[str, str]:
         """Return an insertion-ordered training/scoring record."""
         return dict(zip(FEATURE_COLUMNS, self.values, strict=True))
+
+    def with_distances(self, *, stop_distance: Decimal, target_distance: Decimal) -> "FeatureVector":
+        """The same market observation labelled for another stop/target size.
+
+        Only the two configured-distance columns differ between sizes; every market feature is
+        computed from the prefix alone. This is exactly the vector ``build_feature_vector`` returns
+        for these distances, without recomputing the window.
+        """
+        values = list(self.values)
+        values[_STOP_DISTANCE_INDEX] = _decimal_text(stop_distance)
+        values[_TARGET_DISTANCE_INDEX] = _decimal_text(target_distance)
+        return FeatureVector(tuple(values))
 
     def canonical_bytes(self) -> bytes:
         """Return byte-stable JSON containing values in exact model order."""

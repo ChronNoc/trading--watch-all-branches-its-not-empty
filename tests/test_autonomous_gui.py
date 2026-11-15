@@ -102,3 +102,15 @@ def test_reports_screen_reads_real_reports_and_never_claims_profit(qapp) -> None
     assert "profitability has been proven" in summary  # the disclaimer line
     # Real reports are present in this repository.
     assert "Reports:" in summary
+
+
+def test_disk_backed_result_tabs_request_data_immediately_when_opened(qtbot, monkeypatch) -> None:
+    """Opening a result tab must not show zero for 5-15 seconds first."""
+    from app.gui.screens import AutonomousIntelligenceScreen, ReportsScreen
+
+    for screen in (AutonomousIntelligenceScreen(), ReportsScreen()):
+        qtbot.addWidget(screen)
+        calls = []
+        monkeypatch.setattr(screen._reader, "request", lambda calls=calls: calls.append(True))
+        screen.show()
+        qtbot.waitUntil(lambda calls=calls: bool(calls), timeout=1000)

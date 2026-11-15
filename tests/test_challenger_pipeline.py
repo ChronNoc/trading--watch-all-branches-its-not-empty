@@ -290,3 +290,106 @@ def test_passing_fixture_creates_loadable_unapproved_challenger(
     assert records[0].runtime_loaded is False
     assert records[0].shadow_predictions == 0
     assert records[0].decision_impact == "none"
+
+
+# --- one session's rows, kept between dataset builds ------------------------------------------------
+
+
+def _no_replay(*args: object, **kwargs: object) -> None:
+    raise AssertionError("a session was replayed although its rows are stored")
+
+
+def test_a_sessions_rows_are_replayed_once_and_then_read_from_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.machine_learning.challenger_pipeline as module
+
+    raw = tmp_path / "raw"
+    _session(raw, 15)
+    _session(raw, 16)
+    output = tmp_path / "models"
+
+    without_store = build_challenger_dataset(raw, config=_config())
+    first = build_challenger_dataset(raw, output_root=output, config=_config())
+    assert first.dataset_id == without_store.dataset_id
+    assert len(list((output / "session_rows").glob("*/*.json"))) == 2
+
+    # Without the published dataset the identical-dataset shortcut cannot answer: the rows must
+    # come from the store, and they must be the very same rows.
+    shutil.rmtree(output / "datasets")
+    monkeypatch.setattr(module, "build_session_training_rows", _no_replay)
+    second = build_challenger_dataset(raw, output_root=output, config=_config())
+
+    assert second.dataset_id == first.dataset_id
+    assert second.rows == first.rows
+    assert second.manifest == first.manifest
+
+
+def test_a_damaged_stored_file_is_rebuilt_not_trusted(tmp_path: Path) -> None:
+    raw = tmp_path / "raw"
+    _session(raw, 15)
+    output = tmp_path / "models"
+    first = build_challenger_dataset(raw, output_root=output, config=_config())
+    (stored,) = (output / "session_rows").glob("*/*.json")
+
+    document = json.loads(stored.read_text(encoding="utf-8"))
+    document["rows"][0]["label"] = 1 - int(document["rows"][0]["label"])     # no longer what was hashed
+    stored.write_text(json.dumps(document), encoding="utf-8")
+    shutil.rmtree(output / "datasets")
+    assert build_challenger_dataset(raw, output_root=output, config=_config()).dataset_id == first.dataset_id
+    assert json.loads(stored.read_text(encoding="utf-8"))["rows"][0]["label"] != document["rows"][0]["label"]
+
+    stored.write_text("{ not json", encoding="utf-8")
+    shutil.rmtree(output / "datasets")
+    assert build_challenger_dataset(raw, output_root=output, config=_config()).rows == first.rows
+
+
+def test_rows_for_every_size_are_prepared_in_one_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.machine_learning.challenger_pipeline as module
+    import app.machine_learning.session_training as training
+    from app.machine_learning.challenger_pipeline import prepare_session_rows
+    from app.research.session_catalog import build_catalog
+
+    raw = tmp_path / "raw"
+    _session(raw, 15)
+    output = tmp_path / "models"
+    (entry,) = build_catalog(raw)
+    other_size = DatasetBuildConfig(SessionTrainingConfig(
+        target_ticks=Decimal("12"), stop_ticks=Decimal("8"),
+        horizon_seconds=20.0, sample_interval_seconds=5.0, window_span_seconds=20.0, warmup_seconds=10.0))
+    configs = (_config(), other_size)
+    expected = [build_challenger_dataset(raw, config=config) for config in configs]
+
+    replays = 0
+    real_stream = training.stream_session_events
+
+    def counted(*args: object, **kwargs: object):  # noqa: ANN202
+        nonlocal replays
+        replays += 1
+        return real_stream(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(training, "stream_session_events", counted)
+    status = prepare_session_rows(entry, raw_root=raw, output_root=output, configs=configs)
+    assert (status.outcome, status.sizes, replays) == ("built", 2, 1)
+    assert status.rows == sum(len(dataset.rows) for dataset in expected)
+    assert prepare_session_rows(entry, raw_root=raw, output_root=output, configs=configs).outcome == "stored"
+    assert replays == 1
+
+    monkeypatch.setattr(module, "build_session_training_rows", _no_replay)
+    for config, cold in zip(configs, expected):
+        assert build_challenger_dataset(raw, output_root=output, config=config).dataset_id == cold.dataset_id
+
+
+def test_preparing_rows_reports_a_failure_instead_of_raising(tmp_path: Path) -> None:
+    from app.machine_learning.challenger_pipeline import prepare_session_rows
+    from app.research.session_catalog import build_catalog
+
+    raw = tmp_path / "raw"
+    session = _session(raw, 15)
+    (entry,) = build_catalog(raw)
+    shutil.rmtree(session / "depth_parts")
+
+    status = prepare_session_rows(entry, raw_root=raw, output_root=tmp_path / "models", configs=(_config(),))
+
+    assert status.outcome == "failed" and "depth" in status.detail
+    assert not (tmp_path / "models").exists()

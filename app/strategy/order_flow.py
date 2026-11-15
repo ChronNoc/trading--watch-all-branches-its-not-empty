@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from dataclasses import dataclass
 from decimal import ROUND_FLOOR, Decimal
 from enum import StrEnum
@@ -150,30 +152,295 @@ def detect_liquidity_blocks(
     thresholds: OrderFlowThresholds = OrderFlowThresholds(),
 ) -> tuple[LiquidityBlock, ...]:
     """Detect large visible bid/ask blocks and their durability/reload behavior."""
+    global _last_detection
     _validate_thresholds(thresholds)
     if not snapshots:
         return ()
+    # One decision asks for the same window's blocks several times (once per direction, again
+    # inside the checklist), and so does every policy replaying the session with the same block
+    # size. Of the thresholds only ``large_block_minimum`` enters the detection, so the same
+    # immutable window and the same minimum give the same blocks.
+    minimum = thresholds.large_block_minimum
+    remembered_window, remembered_blocks = _last_detection
+    if remembered_window is snapshots:
+        known = remembered_blocks.get(minimum)
+        if known is not None:
+            return known
 
+    detected = _detect_with_arrays(snapshots, minimum)
+    if detected is None:
+        detected = _detect_by_scanning(snapshots, minimum, thresholds)
+    if (type(snapshots) is tuple and type(minimum) is Decimal
+            and type(snapshots[0]) is MarketState and type(snapshots[-1]) is MarketState):
+        if remembered_window is snapshots:
+            remembered_blocks[minimum] = detected
+        else:
+            _last_detection = (snapshots, {minimum: detected})
+    return detected
+
+
+def _detect_by_scanning(
+    snapshots: Sequence[MarketState],
+    minimum: Decimal,
+    thresholds: OrderFlowThresholds,
+) -> tuple[LiquidityBlock, ...]:
+    """Block detection written out level by level: the definition ``_detect_with_arrays`` follows."""
     candidates: set[tuple[BookSide, Decimal]] = set()
-    # Each snapshot's price -> size, built once: a block's history is then a lookup per
-    # snapshot instead of a scan of the book per snapshot per candidate (same sizes).
-    books: dict[BookSide, list[dict[Decimal, Decimal]]] = {BookSide.BID: [], BookSide.ASK: []}
+    # Each snapshot's price -> size per side: a block's history is then a lookup per snapshot
+    # instead of a scan of the book per snapshot per candidate (same sizes). A snapshot whose
+    # largest level is below the minimum has no candidate level, so its levels are not walked.
+    bid_books: list[dict[Decimal, Decimal]] = []
+    ask_books: list[dict[Decimal, Decimal]] = []
     for snapshot in snapshots:
-        for side in (BookSide.BID, BookSide.ASK):
-            sizes: dict[Decimal, Decimal] = {}
-            for level in _depth_for_side(snapshot, side):
-                sizes.setdefault(level.price, level.size)   # the first level at a price, as before
-                if level.size >= thresholds.large_block_minimum:
-                    candidates.add((side, level.price))
-            books[side].append(sizes)
+        bid_levels, bid_sizes, bid_peak, ask_levels, ask_sizes, ask_peak = _book_summary(snapshot)
+        if bid_peak is not None and bid_peak >= minimum:
+            for level in bid_levels:
+                if level.size >= minimum:
+                    candidates.add((BookSide.BID, level.price))
+        bid_books.append(bid_sizes)
+        if ask_peak is not None and ask_peak >= minimum:
+            for level in ask_levels:
+                if level.size >= minimum:
+                    candidates.add((BookSide.ASK, level.price))
+        ask_books.append(ask_sizes)
 
     zero = Decimal("0")
     blocks = tuple(
-        _build_liquidity_block(snapshots, side, price, thresholds,
-                               sizes=[book.get(price, zero) for book in books[side]])
+        _build_liquidity_block(
+            snapshots, side, price, thresholds,
+            sizes=[book.get(price, zero) for book in (bid_books if side == BookSide.BID else ask_books)])
         for side, price in sorted(candidates, key=lambda item: (item[0].value, item[1]))
     )
-    return tuple(block for block in blocks if block.peak_size >= thresholds.large_block_minimum)
+    return tuple(block for block in blocks if block.peak_size >= minimum)
+
+
+# --- Speed only: block detection as array arithmetic over the window ------------------------------
+# An evaluation looks at every candidate price in every snapshot of a three-minute window (about 720
+# snapshots, dozens of candidates): on a busy day that scan was most of the replay's time. The same
+# statistics are computed here a column at a time with NumPy. Every value equals the scan's - peak
+# and latest sizes and prices are the very Decimal objects the scan would pick - and any window the
+# arithmetic cannot represent exactly (a price listed twice on one side, a size or threshold a float
+# cannot hold exactly, something that is not a MarketState) is left to ``_detect_by_scanning``.
+
+_PRICE_IDS: dict[Decimal, int] = {}      # one small integer per distinct price value (never reused)
+_PRICE_BY_ID: list[Decimal] = []         # the first price object given each id
+_PRICE_ID_LOCK = threading.Lock()
+# (price ids, sizes, levels, prices strictly falling, prices strictly rising)
+_SideArrays = tuple["np.ndarray", "np.ndarray", tuple[DepthLevel, ...], bool, bool]
+_recent_arrays: dict[int, tuple[MarketState, tuple[_SideArrays, _SideArrays] | None]] = {}
+_older_arrays: dict[int, tuple[MarketState, tuple[_SideArrays, _SideArrays] | None]] = {}
+_last_window: tuple[object, object] = (None, None)
+
+
+def _price_id(price: Decimal) -> int:
+    known = _PRICE_IDS.get(price)
+    if known is None:
+        with _PRICE_ID_LOCK:            # the two tables must agree even if two threads add prices
+            known = _PRICE_IDS.get(price)
+            if known is None:
+                _PRICE_BY_ID.append(price)
+                known = _PRICE_IDS[price] = len(_PRICE_BY_ID) - 1
+    return known
+
+
+def _side_arrays(levels: tuple[DepthLevel, ...]) -> _SideArrays | None:
+    import numpy as np
+
+    prices = [level.price for level in levels]
+    if len(set(prices)) != len(prices):
+        return None                      # a price twice on one side: the scan keeps the first
+    sizes: list[float] = []
+    for level in levels:
+        size = level.size
+        if type(size) is not Decimal:
+            return None
+        as_float = float(size)
+        if Decimal(as_float) != size:
+            return None                  # not exactly representable: compare as Decimals instead
+        sizes.append(as_float)
+    return (np.fromiter((_price_id(price) for price in prices), dtype=np.int64, count=len(prices)),
+            np.array(sizes, dtype=np.float64), levels,
+            _strictly(prices, falling=True), _strictly(prices, falling=False))
+
+
+def _strictly(prices: Sequence[Decimal], *, falling: bool) -> bool:
+    return all((earlier > later) if falling else (earlier < later) for earlier, later in zip(prices, prices[1:]))
+
+
+def _snapshot_arrays(snapshot: MarketState) -> tuple[_SideArrays, _SideArrays] | None:
+    """Both sides of one snapshot as arrays, remembered by identity (a MarketState never changes)."""
+    global _recent_arrays, _older_arrays
+    key = id(snapshot)
+    entry = _recent_arrays.get(key)
+    if entry is not None and entry[0] is snapshot:
+        return entry[1]
+    entry = _older_arrays.get(key)
+    if entry is None or entry[0] is not snapshot:
+        bids = _side_arrays(_depth_for_side(snapshot, BookSide.BID))
+        asks = _side_arrays(_depth_for_side(snapshot, BookSide.ASK))
+        entry = (snapshot, None if bids is None or asks is None else (bids, asks))
+    if len(_recent_arrays) >= _SUMMARY_LIMIT:
+        _older_arrays = _recent_arrays
+        _recent_arrays = {}
+    _recent_arrays[key] = entry       # holding the snapshot keeps its id from being reused
+    return entry[1]
+
+
+def _window_arrays(snapshots: Sequence[MarketState]):  # noqa: ANN202 - internal NumPy layout
+    """Every snapshot's levels, one side after the other, as flat arrays (None: not representable)."""
+    global _last_window
+    import numpy as np
+
+    if _last_window[0] is snapshots:
+        return _last_window[1]
+    rows_of_arrays = []
+    for snapshot in snapshots:
+        if type(snapshot) is not MarketState:
+            return None
+        arrays = _snapshot_arrays(snapshot)
+        if arrays is None:
+            return None
+        rows_of_arrays.append(arrays)
+    window = []
+    for side_index in (0, 1):
+        sides = [arrays[side_index] for arrays in rows_of_arrays]
+        lengths = np.fromiter((len(side[2]) for side in sides), dtype=np.int64, count=len(sides))
+        starts = np.concatenate(([0], np.cumsum(lengths)[:-1])) if len(sides) else np.zeros(0, np.int64)
+        ids = np.concatenate([side[0] for side in sides]) if len(sides) else np.zeros(0, np.int64)
+        sizes = np.concatenate([side[1] for side in sides]) if len(sides) else np.zeros(0, np.float64)
+        rows = np.repeat(np.arange(len(sides), dtype=np.int64), lengths)
+        falling = np.fromiter((side[3] for side in sides), dtype=bool, count=len(sides))
+        rising = np.fromiter((side[4] for side in sides), dtype=bool, count=len(sides))
+        window.append((ids, sizes, rows, starts, [side[2] for side in sides], falling, rising))
+    result = tuple(window)
+    if type(snapshots) is tuple:
+        _last_window = (snapshots, result)
+    return result
+
+
+def _detect_with_arrays(snapshots: Sequence[MarketState], minimum: Decimal) -> tuple[LiquidityBlock, ...] | None:
+    if type(minimum) is not Decimal or not minimum.is_finite():
+        return None
+    threshold = float(minimum)
+    if Decimal(threshold) != minimum:
+        return None
+    window = _window_arrays(snapshots)
+    if window is None:
+        return None
+    bids, asks = window
+    # The scan sorts blocks by (side, price): "ask" < "bid".
+    return (*_side_blocks(snapshots, asks, BookSide.ASK, minimum, threshold),
+            *_side_blocks(snapshots, bids, BookSide.BID, minimum, threshold))
+
+
+def _side_blocks(snapshots, side_arrays, side: BookSide, minimum: Decimal, threshold: float):  # noqa: ANN001, ANN202
+    import numpy as np
+
+    ids, sizes, rows, starts, levels, _falling, _rising = side_arrays
+    if not len(sizes):
+        return ()
+    at_or_above = sizes >= threshold
+    if not at_or_above.any():
+        return ()
+    count = len(snapshots)
+    candidates = np.unique(ids[at_or_above])                 # sorted price ids
+    column_of = np.searchsorted(candidates, ids)
+    column_of[column_of >= len(candidates)] = 0
+    present = candidates[column_of] == ids                   # entries at a candidate price
+    entries = np.flatnonzero(present)
+    columns = column_of[entries]
+    matrix = np.zeros((count, len(candidates)), dtype=np.float64)
+    matrix[rows[entries], columns] = sizes[entries]
+    entry_at = np.full((count, len(candidates)), -1, dtype=np.int64)
+    entry_at[rows[entries], columns] = entries
+
+    seen = matrix >= threshold
+    observations = seen.sum(axis=0)
+    first_row = seen.argmax(axis=0)
+    last_row = count - 1 - seen[::-1].argmax(axis=0)
+    peak_row = matrix.argmax(axis=0)                         # first snapshot holding the largest size
+    if count >= 2:
+        rising = seen[1:] & ~seen[:-1]
+        falling = ~seen[1:] & seen[:-1]
+        first_fall = np.where(falling.any(axis=0), falling.argmax(axis=0), count)
+        # A reload is a return to the minimum after the block has once dropped below it.
+        reloads = (rising & (np.arange(count - 1)[:, None] > first_fall[None, :])).sum(axis=0)
+    else:
+        reloads = np.zeros(len(candidates), dtype=np.int64)
+    # The price object: the first level at that price, in snapshot order, at or above the minimum.
+    qualifying = np.flatnonzero(at_or_above)
+    _, first_index = np.unique(column_of[qualifying], return_index=True)
+    first_entry = qualifying[first_index]
+
+    def level_of(entry: int) -> DepthLevel:
+        row = int(rows[entry])
+        return levels[row][int(entry - starts[row])]
+
+    zero = Decimal("0")
+    blocks = []
+    first_timestamp = snapshots[0].timestamp_ns
+    for column in range(len(candidates)):
+        latest_entry = int(entry_at[count - 1, column])
+        latest_size = level_of(latest_entry).size if latest_entry >= 0 else zero
+        blocks.append(LiquidityBlock(
+            side=side,
+            price=level_of(int(first_entry[column])).price,
+            peak_size=level_of(int(entry_at[peak_row[column], column])).size,
+            latest_size=latest_size,
+            observations=int(observations[column]),
+            first_seen_timestamp_ns=snapshots[int(first_row[column])].timestamp_ns or first_timestamp,
+            last_seen_timestamp_ns=snapshots[int(last_row[column])].timestamp_ns or first_timestamp,
+            reload_count=int(reloads[column]),
+            vanished_by_end=latest_size < minimum,
+        ))
+    blocks.sort(key=lambda block: block.price)
+    return tuple(blocks)
+
+
+# --- Speed only: what one snapshot contributes to block detection ---------------------------------
+# A sampled snapshot stays in the strategy window for minutes and is read by every evaluation in
+# that time, so its per-side price -> size map and largest size are worked out once and remembered
+# by identity. A MarketState never changes, so the remembered values are exactly what a fresh scan
+# of its levels gives; anything that is not a MarketState is scanned every time, as before.
+_BookSummary = tuple[
+    tuple[DepthLevel, ...], dict[Decimal, Decimal], Decimal | None,
+    tuple[DepthLevel, ...], dict[Decimal, Decimal], Decimal | None,
+]
+_SUMMARY_LIMIT = 4096
+_recent_summaries: dict[int, tuple[MarketState, _BookSummary]] = {}
+_older_summaries: dict[int, tuple[MarketState, _BookSummary]] = {}
+_last_detection: tuple[object, dict[Decimal, tuple[LiquidityBlock, ...]]] = (None, {})
+
+
+def _side_summary(levels: tuple[DepthLevel, ...]) -> tuple[tuple[DepthLevel, ...], dict[Decimal, Decimal], Decimal | None]:
+    sizes: dict[Decimal, Decimal] = {}
+    peak: Decimal | None = None
+    for level in levels:
+        sizes.setdefault(level.price, level.size)   # the first level at a price
+        if peak is None or level.size > peak:
+            peak = level.size
+    return levels, sizes, peak
+
+
+def _book_summary(snapshot: MarketState) -> _BookSummary:
+    """Top-of-book levels, price -> size and largest size for each side of one snapshot."""
+    global _recent_summaries, _older_summaries
+    key = id(snapshot)
+    entry = _recent_summaries.get(key)
+    if entry is not None and entry[0] is snapshot:
+        return entry[1]
+    entry = _older_summaries.get(key)
+    if entry is None or entry[0] is not snapshot:
+        summary: _BookSummary = (*_side_summary(_depth_for_side(snapshot, BookSide.BID)),
+                                 *_side_summary(_depth_for_side(snapshot, BookSide.ASK)))
+        if type(snapshot) is not MarketState:
+            return summary
+        entry = (snapshot, summary)     # holding the snapshot keeps its id from being reused
+    if len(_recent_summaries) >= _SUMMARY_LIMIT:
+        _older_summaries = _recent_summaries
+        _recent_summaries = {}
+    _recent_summaries[key] = entry
+    return entry[1]
 
 
 def calculate_cvd_delta(snapshots: Sequence[MarketState]) -> Decimal:
@@ -589,11 +856,15 @@ def _check_block_stability(
             thresholds.block_stability_tail_seconds * NANOSECONDS_PER_SECOND
         )
         scoped = [s for s in snapshots if s.timestamp_ns >= cutoff_ns] or list(snapshots)
-    dominant_prices = _dominant_block_prices(scoped, side, thresholds)
-    if len(dominant_prices) < thresholds.durable_block_min_snapshots:
+    summary = _dominant_summary_with_arrays(snapshots, scoped, side, thresholds.large_block_minimum)
+    if summary is None:
+        dominant_prices = _dominant_block_prices(scoped, side, thresholds)
+        summary = (len(dominant_prices), max(dominant_prices, default=None), min(dominant_prices, default=None))
+    count, highest, lowest = summary
+    if count < thresholds.durable_block_min_snapshots:
         return _fail("defending_block_stable", "No stable defending block sequence")
 
-    movement_ticks = (max(dominant_prices) - min(dominant_prices)) / thresholds.tick_size
+    movement_ticks = (highest - lowest) / thresholds.tick_size  # type: ignore[operator]
     if movement_ticks > thresholds.block_move_tolerance_ticks:
         return _fail("defending_block_stable", "The block is moving instead of holding")
     return _pass("defending_block_stable", "Defending block is stable, not chasing price")
@@ -861,6 +1132,45 @@ def _loading_liquidity(snapshots: Sequence[MarketState], direction: TradeDirecti
         if delta > Decimal("0"):
             added += delta
     return added
+
+
+def _dominant_summary_with_arrays(
+    snapshots: Sequence[MarketState],
+    scoped: Sequence[MarketState],
+    side: BookSide,
+    minimum: Decimal,
+) -> tuple[int, Decimal | None, Decimal | None] | None:
+    """``_dominant_block_prices`` reduced to (count, highest, lowest), from the window's arrays.
+
+    The scoped snapshots must be the window's last ones (a time cut of a time-ordered window). On a
+    side in book order the level nearest the market among the large ones is simply the first large
+    level. None: not representable this way, so the caller walks the snapshots as before.
+    """
+    import numpy as np
+
+    if type(minimum) is not Decimal or not minimum.is_finite() or not scoped:
+        return None
+    threshold = float(minimum)
+    if Decimal(threshold) != minimum:
+        return None
+    start = len(snapshots) - len(scoped)
+    if start < 0 or scoped[0] is not snapshots[start] or scoped[-1] is not snapshots[-1]:
+        return None
+    window = _window_arrays(snapshots)
+    if window is None:
+        return None
+    falling = side == BookSide.BID
+    ids, sizes, rows, _starts, _levels, rows_falling, rows_rising = window[0 if falling else 1]
+    if not (rows_falling if falling else rows_rising)[start:].all():
+        return None                     # a side out of book order: the nearest level is not the first
+    large = (sizes >= threshold) & (rows >= start)
+    if not large.any():
+        return 0, None, None
+    large_entries = np.flatnonzero(large)
+    _, first = np.unique(rows[large_entries], return_index=True)       # the first large level per snapshot
+    dominant = ids[large_entries[first]]
+    prices = [_PRICE_BY_ID[int(price_id)] for price_id in np.unique(dominant)]
+    return len(dominant), max(prices), min(prices)
 
 
 def _dominant_block_prices(

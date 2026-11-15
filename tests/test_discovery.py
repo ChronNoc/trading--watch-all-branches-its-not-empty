@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from app.discovery.backtest import CostModel, ParameterSet, run_backtest
-from app.discovery.decay import DecayMonitor
 from app.discovery.episodes import generate_synthetic_episodes
 from app.discovery.gates import (
     FeatureSpec,
@@ -325,23 +324,6 @@ def test_shadow_comparison_blocks_non_improving_leader(tmp_path: Path) -> None:
     if result.leader is not None:
         assert result.beat_previous_best is False
         assert result.recommendation_path is None
-
-
-def test_decay_monitor_flags_drift_after_warmup() -> None:
-    """Sustained underperformance versus baseline raises the drift flag."""
-    monitor = DecayMonitor(baseline_expectancy_r=Decimal("0.5"), window=30, min_observations=10)
-
-    report = None
-    for _ in range(30):
-        report = monitor.observe(Decimal("-0.5"))
-    assert report is not None
-    assert report.drifted is True
-    assert "retirement or retraining" in report.reason
-
-    healthy = DecayMonitor(baseline_expectancy_r=Decimal("0.5"), window=30, min_observations=10)
-    for _ in range(30):
-        report = healthy.observe(Decimal("0.5"))
-    assert report.drifted is False
 
 
 def test_supervisor_reads_mode_and_never_writes(tmp_path: Path) -> None:

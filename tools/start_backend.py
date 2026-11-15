@@ -51,6 +51,27 @@ def _training_progress(runtime_dir: Path):  # noqa: ANN202 - TrainingProgress, i
     return TrainingProgress(Path(runtime_dir) / "training_progress.json")
 
 
+IMPORT_PIPELINE_CHECK_SECONDS = 600.0
+
+
+def _keep_import_pipeline_going(raw_root: Path, log, *, first_check_after: float = 300.0) -> None:  # noqa: ANN001
+    """Every few minutes, start the import pipeline's runner if imported work is waiting.
+
+    The check itself is light (session manifests and a few small state files; no market data is
+    read) and never raises into the backend: recording always comes first.
+    """
+    time.sleep(first_check_after)       # capture first; and a short-lived (test) backend never gets here
+    while True:
+        try:
+            from app.research.import_pipeline import ensure_import_pipeline
+
+            if ensure_import_pipeline(raw_root):
+                log.info("import pipeline: runner started for imported sessions that need processing")
+        except Exception as error:  # noqa: BLE001 - optional work never crashes the backend
+            log.warning("import pipeline check skipped: %s", error)
+        time.sleep(IMPORT_PIPELINE_CHECK_SECONDS)
+
+
 def run_backend(
     runtime_dir: Path,
     *,
@@ -245,6 +266,14 @@ def run_backend(
 
         threading.Thread(target=_propose_autonomous_candidates,
                          name="mnq-autonomous-proposer", daemon=True).start()
+
+    # Imported history: nobody should have to push it along. A detached, low-priority runner
+    # does the replay/research/training; this thread only makes sure one is running whenever an
+    # imported session still needs processing (after a restart, a crash, or a settings change).
+    threading.Thread(
+        target=_keep_import_pipeline_going, args=(config.output_root, logger),
+        name="mnq-import-pipeline-keeper", daemon=True,
+    ).start()
 
     # Unattended-run guards: disk space under the recording root and sustained
     # writer deficit. Action order is fixed: pause research FIRST (optional

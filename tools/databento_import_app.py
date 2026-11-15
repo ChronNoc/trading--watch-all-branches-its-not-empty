@@ -63,7 +63,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         app = QApplication.instance() or QApplication(sys.argv[:1])
-        window = DatabentoImportWindow(out_root=out_root, initial_paths=paths, theme=args.theme)
+        # A start-up check only proves the window opens: it must not queue or start any
+        # processing of the recordings folder (opening the real window does both).
+        window = DatabentoImportWindow(out_root=out_root, initial_paths=paths, theme=args.theme,
+                                       auto_pipeline=not args.smoke)
         if args.smoke:
             app.processEvents()
             window.close()

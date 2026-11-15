@@ -8,7 +8,6 @@ from pathlib import Path
 
 from app.agents import AI_COMMENTARY_LABEL
 from app.agents.ask import answer_question
-from app.agents.llm_backend import enhance_text, ollama_available
 from app.agents.narrator import narrate_decision, narrate_record
 from app.agents.records import DecisionRecord, canonical_condition_name, parse_explanation_lines
 from app.agents.session_reviewer import build_review, write_review
@@ -199,14 +198,6 @@ def test_narrate_record_round_trip() -> None:
     record = _record("REJECTED", REJECTED_LINES)
 
     assert narrate_record(record) == narrate_decision(record.setup_name, record.decision, record.explanations)
-
-
-def test_llm_backend_degrades_to_none_without_a_server() -> None:
-    """With no local Ollama server, the optional backend fails soft."""
-    unreachable = "http://127.0.0.1:9"
-
-    assert ollama_available(unreachable, timeout=0.2) is False
-    assert enhance_text("rewrite this", host=unreachable, timeout=0.2) is None
 
 
 def test_agents_never_reference_execution_modules() -> None:

@@ -46,6 +46,24 @@ def test_config_hash_is_immutable_and_discriminating() -> None:
     assert len(a.config_hash) == 16
 
 
+def test_automatic_entry_grid_is_distinct_and_matches_paper_exits() -> None:
+    from app.research.build_orchestrator import _episode_config
+    from app.research.research_service import current_paper_candidates
+
+    paper = _episode_config()
+    candidates = current_paper_candidates()
+    assert [candidate.strategy_profile for candidate in candidates] == [
+        "relaxed",
+        "research_balanced",
+        "research_selective",
+        "research_tape_confirmed",
+        "research_reload_strict",
+    ]
+    assert len({candidate.config_hash for candidate in candidates}) == 5
+    assert all(candidate.target_reward_risk == paper.target_reward_risk for candidate in candidates)
+    assert all(candidate.break_even_trigger_ticks == paper.break_even_trigger_ticks for candidate in candidates)
+
+
 def test_one_setup_evaluated_by_many_candidates_counts_once() -> None:
     """Three candidates trading the same underlying setup = 3 raw trades, 1 unique."""
     canon = canonical_candidate()
@@ -122,16 +140,16 @@ def test_throttle_yields_to_data_capture() -> None:
     assert throttle_worker_count(8, saturated) == 1
 
 
-def test_resolve_worker_count_respects_mode_and_cores() -> None:
-    """High-performance uses all cores; the default is a small fixed cap; explicit clamps."""
+def test_resolve_worker_count_respects_global_cpu_ceiling() -> None:
+    """Every mode is clamped to the small global background ceiling."""
     hw = HardwareProfile(cpu_cores=8, total_memory_gb=32.0, gpu_name=None, gpu_available=False)
-    assert resolve_worker_count(hw, ResearchRuntimeConfig()) == 2       # was 7: the PC powered off at 15 of 16
+    assert resolve_worker_count(hw, ResearchRuntimeConfig()) == 5
     big = HardwareProfile(cpu_cores=16, total_memory_gb=32.0, gpu_name=None, gpu_available=False)
-    assert resolve_worker_count(big, ResearchRuntimeConfig()) == 2
+    assert resolve_worker_count(big, ResearchRuntimeConfig()) == 10
     one = HardwareProfile(cpu_cores=1, total_memory_gb=4.0, gpu_name=None, gpu_available=False)
     assert resolve_worker_count(one, ResearchRuntimeConfig()) == 1
-    assert resolve_worker_count(hw, ResearchRuntimeConfig(high_performance=True)) == 8
-    assert resolve_worker_count(hw, ResearchRuntimeConfig(worker_count=100)) == 8
+    assert resolve_worker_count(hw, ResearchRuntimeConfig(high_performance=True)) == 5
+    assert resolve_worker_count(hw, ResearchRuntimeConfig(worker_count=100)) == 5
     assert resolve_worker_count(hw, ResearchRuntimeConfig(worker_count=2)) == 2
 
 

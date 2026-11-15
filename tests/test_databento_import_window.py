@@ -43,6 +43,7 @@ def finish(qtbot: object, window: DatabentoImportWindow) -> None:
 
 
 def make(qtbot: object, tmp_path: Path, **kwargs: object) -> DatabentoImportWindow:
+    kwargs.setdefault("auto_pipeline", False)
     window = DatabentoImportWindow(out_root=tmp_path / "raw", **kwargs)  # type: ignore[arg-type]
     qtbot.addWidget(window)  # type: ignore[attr-defined]
     return window
@@ -57,7 +58,7 @@ def test_the_window_opens_ready_with_nothing_imported_and_nothing_to_stop(qtbot:
     assert page.state_badge.text() == "READY" and not page.running
     assert not page.stop_button.isEnabled() and page.files_button.isEnabled() and page.folder_button.isEnabled()
     assert page.results_table.rowCount() == 1 and page.results_table.item(0, 1).text() == "no files imported yet"
-    assert not page.training_option.isChecked(), "machine-learning training must be off by default"
+    assert page.training_option.isChecked(), "the user requested automatic offline training by default"
     assert page.files_button.property("variant") == "primary"
 
 
@@ -142,6 +143,28 @@ def test_the_training_option_is_passed_to_the_import_when_ticked(qtbot: object, 
     finish(qtbot, window)
     manifest = next((tmp_path / "raw").glob("*/*/session_manifest.json")).read_text(encoding="utf-8")
     assert '"allow_model_training": true' in manifest
+
+
+def test_import_queues_the_automatic_pipeline_and_reopening_lists_existing_sessions(
+    qtbot: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queued: list[tuple[tuple[str, ...], bool]] = []
+
+    def fake_queue(raw_root, session_ids, *, allow_training, launch=True):  # noqa: ANN001, ANN202
+        queued.append((tuple(session_ids), allow_training))
+        return tmp_path / "request.json"
+
+    monkeypatch.setattr(module, "enqueue_import_pipeline", fake_queue)
+    window = DatabentoImportWindow(out_root=tmp_path / "raw", auto_pipeline=True)
+    qtbot.addWidget(window)  # type: ignore[attr-defined]
+    drop(window, write_csv(tmp_path / "auto.mbp-10.csv", Gen(seed=14).run(500)[0]))
+    finish(qtbot, window)
+    assert queued and queued[0][1] is True
+
+    reopened = DatabentoImportWindow(out_root=tmp_path / "raw", auto_pipeline=False)
+    qtbot.addWidget(reopened)  # type: ignore[attr-defined]
+    assert reopened.page.already_tile.value.text() == "1"
+    assert reopened.page.results_table.item(0, 2).text() == "ALREADY IMPORTED"
 
 
 def test_a_file_given_at_start_up_is_imported_straight_away(qtbot: object, tmp_path: Path) -> None:
@@ -237,7 +260,13 @@ def test_the_launcher_resolves_paths_before_changing_directory_and_has_a_start_u
 ) -> None:
     from tools import databento_import_app as launcher
 
+    import app.research.import_pipeline as pipeline
+
     args = launcher.parse_args(["a.csv", "--theme", "light", "--smoke"])
     assert args.paths == [Path("a.csv")] and args.theme == "light" and args.smoke is True
     monkeypatch.chdir(tmp_path)
+    started: list[object] = []
+    monkeypatch.setattr(module, "ensure_import_pipeline", lambda root: started.append(root) or False)
+    monkeypatch.setattr(pipeline, "_launch_runner", lambda root: started.append(root))
     assert launcher.main(["--smoke"]) == 0
+    assert started == []          # the start-up check never processes the real recordings folder

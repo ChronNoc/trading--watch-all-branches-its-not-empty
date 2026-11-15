@@ -9,6 +9,10 @@ from app.strategy.order_flow import OrderFlowThresholds
 from app.strategy.profiles import (
     CANONICAL,
     RELAXED,
+    RESEARCH_BALANCED,
+    RESEARCH_RELOAD_STRICT,
+    RESEARCH_SELECTIVE,
+    RESEARCH_TAPE_CONFIRMED,
     normalize_profile,
     thresholds_for_profile,
 )
@@ -62,6 +66,27 @@ def test_unknown_profile_falls_back_to_canonical() -> None:
     assert normalize_profile(None) == CANONICAL
     assert normalize_profile("RELAXED") == RELAXED
     assert normalize_profile("  relaxed ") == RELAXED
+
+
+def test_entry_research_profiles_are_distinct_preregistered_rules() -> None:
+    profiles = {
+        name: thresholds_for_profile(
+            name,
+            tick_size=TICK,
+            large_block_minimum=Decimal("90"),
+            absorption_volume_minimum=Decimal("400"),
+        )
+        for name in (
+            RESEARCH_BALANCED,
+            RESEARCH_SELECTIVE,
+            RESEARCH_TAPE_CONFIRMED,
+            RESEARCH_RELOAD_STRICT,
+        )
+    }
+    assert profiles[RESEARCH_SELECTIVE].absorption_volume_minimum > profiles[RESEARCH_BALANCED].absorption_volume_minimum
+    assert profiles[RESEARCH_TAPE_CONFIRMED].min_continuation_ticks == Decimal("4")
+    assert profiles[RESEARCH_RELOAD_STRICT].min_reload_count == 2
+    assert all(not thresholds.enforce_opening_observation for thresholds in profiles.values())
 
 
 def test_opening_observation_gate_can_be_disabled() -> None:

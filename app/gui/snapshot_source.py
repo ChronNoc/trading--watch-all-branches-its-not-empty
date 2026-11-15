@@ -207,7 +207,13 @@ class SnapshotSource:
             labelled = True
         except Exception:  # noqa: BLE001 - never let the volatility column drop the catalog
             labels = {}
-        ordered = sorted(entries, key=lambda entry: entry.session_id, reverse=True)  # newest first
+        newest = sorted(entries, key=lambda entry: entry.session_id, reverse=True)
+        # Databento imports are the user's deliberate historical evidence. Pin
+        # them before recent fragmented live captures so they remain visible in
+        # the bounded table instead of disappearing below hundreds of sessions.
+        imported = [entry for entry in newest if "__databento" in entry.session_id]
+        imported_ids = {entry.session_id for entry in imported}
+        ordered = (imported + [entry for entry in newest if entry.session_id not in imported_ids])[:limit]
         rows = tuple(
             SessionRow(
                 session_id=entry.session_id,
@@ -225,7 +231,7 @@ class SnapshotSource:
                 regime=self._session_regime(entry.utc_start),
                 volatility=labels.get(entry.session_id, ""),
             )
-            for entry in ordered[:limit]
+            for entry in ordered
         )
         buckets: tuple = ()
         if labelled:

@@ -30,6 +30,32 @@ paper-test on. **Historical only**: the live feed stays Bookmap.
 5. Press **Buy and import ($…)** and confirm the exact price. The app buys the data, waits while
    Databento prepares it, downloads one file per day, and imports it. Progress shows in the
    **Progress** card; **Stop** stops at the next safe point.
+6. After the last day imports, the same **Progress** card continues automatically through two steps:
+   **Step 1** reads each new day ONCE and, from that one read, writes its replay labels, the
+   entry-candidate research of every variant, and the machine-learning rows of every stop/target
+   size (they are stored per day, so a day is never replayed for training again). Days run side by
+   side, the largest first. **Step 2** trains and validates the offline models from the stored rows
+   (about a minute) and writes the report. On the 16-logical-CPU PC the five days of 2026-11-02..06
+   took 27 minutes from nothing (the largest day, 93 million events, sets that time on its own);
+   days that are already done are checked and skipped in about a minute for all five.
+   It never promotes a model or enables LIVE trading.
+7. Nobody has to start, restart or check it. The importer queues the work; the recording backend
+   checks every 10 minutes (and the importer every time it opens) that every imported day - and every
+   live recording fit for training - has been processed for the current code and settings, and that
+   the models were trained on the current data and code (a new trainable session or a commit retrains
+   them). It restarts the work if the PC restarted, it crashed, or a strategy setting changed. After
+   each run it checks its own results (current labels, no research left waiting); anything missing is
+   retried. Each report ends with that self-check, a scoreboard of every strategy variant over all
+   sessions after costs, and the model verdicts. What each day went through is saved in
+   `data/research_state/import_pipeline_done/`; a day that keeps failing is retried three times and
+   then shown as failed in the report until its data, the code or the settings change. Workers are
+   below-normal priority with one compute thread each, at most 10 on this PC (`BACKGROUND_MAX_WORKERS`
+   in `app/runtime/background_limits.py` - lower it first if the PC ever shuts down under load), and
+   they end by themselves if the process that started them dies.
+8. While it runs, the bar includes a local-clock ETA and completed model results appear incrementally
+   on **Research and Model Health** and **Reports**. Imported Databento sessions are pinned at the top
+   of **Sessions and Replay**, so newer short captures cannot hide them. When the whole pipeline ends,
+   Windows shows a desktop notification; success or failure remains saved in the progress file too.
 
 Need a specific range instead? Use the command line (below).
 
@@ -108,9 +134,10 @@ fine), split by day. Databento's binary DBN format is refused, with a message as
   Replay** page of the main app within about half a minute. Importing the same day twice is skipped.
 * Downloads wait in `data/.databento_downloads/` and are deleted once imported; files that could not be
   imported are kept so a retry does not need to buy them again. Both folders are gitignored.
-* Imported days count for replay and research when the importer's quality checks pass. Machine-learning
-  training stays **off** unless you tick *Let machine learning train on this data* before importing or
-  buying (or pass `--allow-training`). For days already imported:
+* Imported days count for replay and research when the importer's quality checks pass. The desktop
+  importer now checks *Let machine learning train on this data* by default and automatically starts the
+  offline pipeline after import; untick it to keep a batch replay/research-only. The command-line importer
+  still requires `--allow-training`. For days already imported:
 
   ```
   py -m tools.databento_training          # which imported days may train, and why not

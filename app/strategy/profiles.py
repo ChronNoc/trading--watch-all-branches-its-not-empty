@@ -26,7 +26,18 @@ from app.strategy.order_flow import OrderFlowThresholds
 
 CANONICAL = "canonical"
 RELAXED = "relaxed"
-PROFILES = (CANONICAL, RELAXED)
+RESEARCH_BALANCED = "research_balanced"
+RESEARCH_SELECTIVE = "research_selective"
+RESEARCH_TAPE_CONFIRMED = "research_tape_confirmed"
+RESEARCH_RELOAD_STRICT = "research_reload_strict"
+PROFILES = (
+    CANONICAL,
+    RELAXED,
+    RESEARCH_BALANCED,
+    RESEARCH_SELECTIVE,
+    RESEARCH_TAPE_CONFIRMED,
+    RESEARCH_RELOAD_STRICT,
+)
 
 
 def normalize_profile(name: str | None) -> str:
@@ -48,7 +59,8 @@ def thresholds_for_profile(
     strategy). ``relaxed`` overrides them with lower research thresholds and
     disables the RTH gate.
     """
-    if normalize_profile(profile) == RELAXED:
+    selected = normalize_profile(profile)
+    if selected == RELAXED:
         # Measured real delayed MNQ book: ~20 levels/side, top sizes 13-63,
         # thin RTH stretches. These lower bounds let setups form there and
         # overnight, producing labeled outcomes for per-session training.
@@ -67,6 +79,70 @@ def thresholds_for_profile(
             block_move_tolerance_ticks=Decimal("30"),
             block_stability_tail_seconds=Decimal("30"),
             absorption_max_progress_ticks=Decimal("16"),
+        )
+    if selected == RESEARCH_BALANCED:
+        return OrderFlowThresholds(
+            tick_size=tick_size,
+            large_block_minimum=Decimal("30"),
+            absorption_volume_minimum=Decimal("120"),
+            follow_through_volume_minimum=Decimal("25"),
+            loading_liquidity_minimum=Decimal("25"),
+            cvd_support_minimum=Decimal("12"),
+            durable_block_min_snapshots=3,
+            min_reload_count=1,
+            enforce_opening_observation=False,
+            block_move_tolerance_ticks=Decimal("20"),
+            block_stability_tail_seconds=Decimal("20"),
+            absorption_max_progress_ticks=Decimal("12"),
+            min_continuation_ticks=Decimal("2"),
+        )
+    if selected == RESEARCH_SELECTIVE:
+        return OrderFlowThresholds(
+            tick_size=tick_size,
+            large_block_minimum=Decimal("40"),
+            absorption_volume_minimum=Decimal("180"),
+            follow_through_volume_minimum=Decimal("35"),
+            loading_liquidity_minimum=Decimal("35"),
+            cvd_support_minimum=Decimal("18"),
+            durable_block_min_snapshots=3,
+            min_reload_count=1,
+            enforce_opening_observation=False,
+            block_move_tolerance_ticks=Decimal("12"),
+            block_stability_tail_seconds=Decimal("15"),
+            absorption_max_progress_ticks=Decimal("8"),
+            min_continuation_ticks=Decimal("3"),
+        )
+    if selected == RESEARCH_TAPE_CONFIRMED:
+        return OrderFlowThresholds(
+            tick_size=tick_size,
+            large_block_minimum=Decimal("25"),
+            absorption_volume_minimum=Decimal("120"),
+            follow_through_volume_minimum=Decimal("40"),
+            loading_liquidity_minimum=Decimal("20"),
+            cvd_support_minimum=Decimal("20"),
+            durable_block_min_snapshots=2,
+            min_reload_count=0,
+            enforce_opening_observation=False,
+            block_move_tolerance_ticks=Decimal("16"),
+            block_stability_tail_seconds=Decimal("20"),
+            absorption_max_progress_ticks=Decimal("6"),
+            min_continuation_ticks=Decimal("4"),
+        )
+    if selected == RESEARCH_RELOAD_STRICT:
+        return OrderFlowThresholds(
+            tick_size=tick_size,
+            large_block_minimum=Decimal("25"),
+            absorption_volume_minimum=Decimal("100"),
+            follow_through_volume_minimum=Decimal("20"),
+            loading_liquidity_minimum=Decimal("20"),
+            cvd_support_minimum=Decimal("10"),
+            durable_block_min_snapshots=3,
+            min_reload_count=2,
+            enforce_opening_observation=False,
+            block_move_tolerance_ticks=Decimal("18"),
+            block_stability_tail_seconds=Decimal("25"),
+            absorption_max_progress_ticks=Decimal("10"),
+            min_continuation_ticks=Decimal("2"),
         )
     return OrderFlowThresholds(
         tick_size=tick_size,

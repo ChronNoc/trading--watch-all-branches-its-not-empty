@@ -45,16 +45,13 @@ AUDITED_CLASSES = (
     "app.strategy.order_flow.OrderFlowThresholds",
     "app.strategy.momentum.MomentumThresholds",
     "app.market.regime_classifier.RegimeClassifier",
-    "app.strategy.shadow.ShadowPipelineConfig",
     "app.research.episode_builder.EpisodeConfig",
     "app.machine_learning.session_training.SessionTrainingConfig",
     "app.machine_learning.train.ModelTrainingConfig",
     "app.paper.execution.ExecutionConfig",
     "app.simulator.fill_engine.FillModelConfig",
     "app.simulator.slippage.SlippageModel",
-    "app.simulator.engine.SimulatorConfig",
     "app.discovery.backtest.CostModel",
-    "app.discovery.paper_account.PaperAccountConfig",
     "app.labs.bidirectional.config.AccountConfig",
     "app.labs.bidirectional.config.ActivationSpec",
     "app.labs.bidirectional.config.BreakEvenConfig",
@@ -149,12 +146,6 @@ RATINGS: dict[str, dict[str, Rating]] = {
         "thin_liquidity": _r("market-scale", "regime", "HIGH", "Fixed contract count for 'thin' depth; depth varies with time of day and contract month."),
         "deep_liquidity": _r("market-scale", "regime", "HIGH", "Fixed contract count for 'deep' depth; same concern."),
     },
-    "ShadowPipelineConfig": {
-        "feature_window_size": _r("count", "context", "MEDIUM", "Snapshots per feature window."),
-        "bid_reload_level": _r("count", "context", "LOW", "A book level index, not a market-scale value."),
-        "bid_reload_threshold": _r("market-scale", "context", "LOW", "One contract, the minimum possible size."),
-        "log_mode": _r("switch", "infra", "LOW", "Observe-only logging mode."),
-    },
     "EpisodeConfig": {
         "tick_size": _TICK,
         "tick_value": _TICK_VALUE,
@@ -248,28 +239,10 @@ RATINGS: dict[str, dict[str, Rating]] = {
         "fixed_ticks": _r("cost", "simulation", "MEDIUM", "Zero fixed slippage is optimistic."),
         "volatility_multiplier": _r("cost", "simulation", "MEDIUM", "Zero means slippage ignores volatility."),
     },
-    "SimulatorConfig": {
-        "acknowledgement_delay_ns": _r("cost", "simulation", "MEDIUM", "Zero latency is optimistic."),
-        "cancel_replace_delay_ns": _r("cost", "simulation", "MEDIUM", "Zero latency is optimistic."),
-        "feature_window_size": _r("count", "context", "MEDIUM", "Snapshots per feature window."),
-        "short_term_volatility": _r("market-scale", "context", "LOW", "An input default of zero, not a tuned threshold."),
-    },
     "CostModel": {
         "commission_r": _r("ratio", "simulation", "MEDIUM", "Commission as a fraction of risk (0.02 R); hand-picked."),
         "slippage_r": _r("ratio", "simulation", "MEDIUM", "Slippage as a fraction of risk (0.05 R); hand-picked."),
         "worst_case_multiplier": _r("ratio", "simulation", "MEDIUM", "Hand-picked stress multiple."),
-    },
-    "PaperAccountConfig": {
-        "starting_balance": _r("structural", "risk", "LOW", "Account size."),
-        "stop_points": _r("market-scale", "exit", "HIGH", "Fixed 10-point stop; not scaled to volatility."),
-        "tick_value": _TICK_VALUE,
-        "ticks_per_point": _r("structural", "instrument", "LOW", "Four ticks per point on MNQ, an exchange fact."),
-        "max_trades_per_day": _LIMIT,
-        "max_losses_per_day": _LIMIT,
-        "daily_loss_fraction": _r("limit", "risk", "LOW", "Daily loss cap from the account rules."),
-        "commission": _r("cost", "simulation", "LOW", "A broker fee."),
-        "slippage_ticks": _r("cost", "simulation", "MEDIUM", "Fixed one tick; optimistic when the market is fast."),
-        "max_account_attempts": _r("count", "risk", "LOW", "A search cap."),
     },
     "AccountConfig": {
         "starting_balance": _r("structural", "risk", "LOW", "Account size."),
@@ -407,9 +380,8 @@ def render_report() -> str:
         "## Validate or scale these first (HIGH)",
         "",
         "Every one is a fixed number in market units. The suggested handling for a market-scale value is to express it as "
-        "a fraction of the walk-forward typical first-hour range (`reference_multiple` in "
-        "`app/strategy/dynamic_thresholds.py`, fed by `VolatilityRegimeTable.typical_range_for`), then check results per "
-        "volatility regime. For a label, report results per regime before trusting any pooled number.",
+        "a fraction of the walk-forward typical first-hour range (`VolatilityRegimeTable.typical_range_for`), then check "
+        "results per volatility regime. For a label, report results per regime before trusting any pooled number.",
         "",
         "| Parameter | Default | Role | Why it is fragile |",
         "|---|---|---|---|",

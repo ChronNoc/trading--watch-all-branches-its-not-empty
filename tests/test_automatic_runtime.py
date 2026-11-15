@@ -22,7 +22,6 @@ from app.market.session_context import SessionContextResolver
 from app.market.state import MarketState
 from app.runtime.controller import AutomaticRuntimeController
 from app.runtime.lifecycle import RuntimeState
-from app.strategy.dynamic_thresholds import DynamicThresholdEngine, RollingBaseline
 from app.strategy.profile_registry import ProfileRegistry
 from app.strategy.session_router import SessionRouter
 from app.strategy.setups import SetupConditionResult, SetupEvaluationResult
@@ -118,37 +117,6 @@ def test_profile_router_uses_exact_profile_then_global_observe_only_fallback() -
     assert exact.decisions_allowed is True
     assert blocked.decisions_allowed is False
     assert "regime blocks decisions" in blocked.reason
-
-
-def test_dynamic_thresholds_use_fallback_then_past_only_baseline() -> None:
-    """Dynamic thresholds report fallback/provisional and historical threshold reasons."""
-    engine = DynamicThresholdEngine(conservative_fallbacks={"aggressive_sell_volume": Decimal("400")})
-    empty = RollingBaseline("aggressive_sell_volume")
-
-    fallback = engine.evaluate(
-        "aggressive_sell_volume",
-        Decimal("300"),
-        {"kind": "percentile", "percentile": 50},
-        empty,
-    )
-    baseline = RollingBaseline.from_values(
-        "aggressive_sell_volume",
-        (Decimal("100"), Decimal("200"), Decimal("300")),
-    )
-    historical = engine.evaluate(
-        "aggressive_sell_volume",
-        Decimal("250"),
-        {"kind": "percentile", "percentile": 50},
-        baseline,
-    )
-    baseline.append(Decimal("1000"))
-
-    assert fallback.threshold_used == Decimal("400")
-    assert fallback.provisional is True
-    assert fallback.passed is False
-    assert historical.threshold_used == Decimal("200")
-    assert historical.normalized_value == Decimal("1.25")
-    assert historical.passed is True
 
 
 def test_runtime_controller_blocks_duplicates_writes_reports_and_stays_shadow_only(tmp_path: Path) -> None:

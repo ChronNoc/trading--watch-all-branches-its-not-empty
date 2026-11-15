@@ -12,13 +12,13 @@ A rating is a judgement about **fragility**: how likely a fixed value is to stop
 
 ## Summary
 
-187 parameters across 20 classes: **23 high**, 55 medium, 109 low.
+169 parameters across 17 classes: **22 high**, 50 medium, 97 low.
 
-By kind: market-scale 55, time 25, count 20, ratio 15, cost 22, limit 13, structural 12, switch 20, model 5.
+By kind: market-scale 52, time 25, count 16, ratio 15, cost 18, limit 10, structural 9, switch 19, model 5.
 
 ## Validate or scale these first (HIGH)
 
-Every one is a fixed number in market units. The suggested handling for a market-scale value is to express it as a fraction of the walk-forward typical first-hour range (`reference_multiple` in `app/strategy/dynamic_thresholds.py`, fed by `VolatilityRegimeTable.typical_range_for`), then check results per volatility regime. For a label, report results per regime before trusting any pooled number.
+Every one is a fixed number in market units. The suggested handling for a market-scale value is to express it as a fraction of the walk-forward typical first-hour range (`VolatilityRegimeTable.typical_range_for`), then check results per volatility regime. For a label, report results per regime before trusting any pooled number.
 
 | Parameter | Default | Role | Why it is fragile |
 |---|---|---|---|
@@ -43,7 +43,6 @@ Every one is a fixed number in market units. The suggested handling for a market
 | `EpisodeConfig.absorption_volume_minimum` | `400` | entry-gate | Copy of OrderFlowThresholds.absorption_volume_minimum; two copies can drift apart. |
 | `SessionTrainingConfig.target_ticks` | `12` | label | Fixed 12-tick target defines every ML label. Base rate and difficulty change with volatility, so labels are not comparable across regimes. |
 | `SessionTrainingConfig.stop_ticks` | `8` | label | Fixed 8-tick stop defines every ML label; same concern as the target. |
-| `PaperAccountConfig.stop_points` | `10` | exit | Fixed 10-point stop; not scaled to volatility. |
 | `ActivationSpec.stop_ticks` | `2` | exit | Fixed 2-tick stop defines the whole Lab outcome; tight stops lose to noise and costs. |
 
 ## Same name in several places
@@ -55,15 +54,14 @@ A parameter defined in more than one class can drift apart. Rows marked **differ
 | `tick_size` | OrderFlowThresholds `0.25`, EpisodeConfig `0.25`, SessionTrainingConfig `0.25`, AccountConfig `0.25`, DailyLearningConfig `0.25` | agree |
 | `large_block_minimum` | OrderFlowThresholds `90`, EpisodeConfig `90` | agree |
 | `absorption_volume_minimum` | OrderFlowThresholds `400`, EpisodeConfig `400` | agree |
-| `feature_window_size` | ShadowPipelineConfig `50`, SimulatorConfig `50` | agree |
-| `tick_value` | EpisodeConfig `0.50`, PaperAccountConfig `0.50`, AccountConfig `0.50` | agree |
+| `tick_value` | EpisodeConfig `0.50`, AccountConfig `0.50` | agree |
 | `window_span_seconds` | EpisodeConfig `180.0`, SessionTrainingConfig `180.0` | agree |
 | `break_even_trigger_ticks` | EpisodeConfig `0`, ExecutionConfig `0` | agree |
 | `break_even_lock_ticks` | EpisodeConfig `0`, ExecutionConfig `0` | agree |
 | `trail_activation_ticks` | EpisodeConfig `0`, ExecutionConfig `0` | agree |
 | `trail_distance_ticks` | EpisodeConfig `0`, ExecutionConfig `0` | agree |
 | `max_entries_per_day` | EpisodeConfig `3`, ExecutionConfig `3`, ProjectSafetyLimits `3` | agree |
-| `max_losses_per_day` | EpisodeConfig `3`, ExecutionConfig `3`, PaperAccountConfig `3`, ProjectSafetyLimits `3` | agree |
+| `max_losses_per_day` | EpisodeConfig `3`, ExecutionConfig `3`, ProjectSafetyLimits `3` | agree |
 | `fixed_contracts` | EpisodeConfig `0`, ExecutionConfig `0` | agree |
 | `max_risk_per_trade_usd` | EpisodeConfig `0`, ExecutionConfig `0` | agree |
 | `min_reward_risk` | EpisodeConfig `0`, ExecutionConfig `0` | agree |
@@ -75,7 +73,6 @@ A parameter defined in more than one class can drift apart. Rows marked **differ
 | `commission_per_contract` | ExecutionConfig `1.24`, FillModelConfig `1.24`, AccountConfig `0.62` | **differ** |
 | `entry_slippage_ticks` | ExecutionConfig `1`, AccountConfig `0` | **differ** |
 | `stop_slippage_ticks` | ExecutionConfig `1`, AccountConfig `1` | agree |
-| `starting_balance` | PaperAccountConfig `100000`, AccountConfig `100000` | agree |
 
 ## Every parameter
 
@@ -134,17 +131,6 @@ A parameter defined in more than one class can drift apart. Rows marked **differ
 | `extreme_volatility` | `1.50` | market-scale | regime | HIGH | Absolute tick-volatility cut-off; same concern. |
 | `thin_liquidity` | `50` | market-scale | regime | HIGH | Fixed contract count for 'thin' depth; depth varies with time of day and contract month. |
 | `deep_liquidity` | `250` | market-scale | regime | HIGH | Fixed contract count for 'deep' depth; same concern. |
-
-### ShadowPipelineConfig
-
-`app.strategy.shadow.ShadowPipelineConfig`
-
-| Field | Default | Kind | Role | Risk | Note |
-|---|---|---|---|---|---|
-| `feature_window_size` | `50` | count | context | MEDIUM | Snapshots per feature window. |
-| `bid_reload_level` | `1` | count | context | LOW | A book level index, not a market-scale value. |
-| `bid_reload_threshold` | `1` | market-scale | context | LOW | One contract, the minimum possible size. |
-| `log_mode` | `'observe'` | switch | infra | LOW | Observe-only logging mode. |
 
 ### EpisodeConfig
 
@@ -269,17 +255,6 @@ A parameter defined in more than one class can drift apart. Rows marked **differ
 | `fixed_ticks` | `0` | cost | simulation | MEDIUM | Zero fixed slippage is optimistic. |
 | `volatility_multiplier` | `0` | cost | simulation | MEDIUM | Zero means slippage ignores volatility. |
 
-### SimulatorConfig
-
-`app.simulator.engine.SimulatorConfig`
-
-| Field | Default | Kind | Role | Risk | Note |
-|---|---|---|---|---|---|
-| `acknowledgement_delay_ns` | `0` | cost | simulation | MEDIUM | Zero latency is optimistic. |
-| `cancel_replace_delay_ns` | `0` | cost | simulation | MEDIUM | Zero latency is optimistic. |
-| `feature_window_size` | `50` | count | context | MEDIUM | Snapshots per feature window. |
-| `short_term_volatility` | `0` | market-scale | context | LOW | An input default of zero, not a tuned threshold. |
-
 ### CostModel
 
 `app.discovery.backtest.CostModel`
@@ -289,23 +264,6 @@ A parameter defined in more than one class can drift apart. Rows marked **differ
 | `commission_r` | `0.02` | ratio | simulation | MEDIUM | Commission as a fraction of risk (0.02 R); hand-picked. |
 | `slippage_r` | `0.05` | ratio | simulation | MEDIUM | Slippage as a fraction of risk (0.05 R); hand-picked. |
 | `worst_case_multiplier` | `3` | ratio | simulation | MEDIUM | Hand-picked stress multiple. |
-
-### PaperAccountConfig
-
-`app.discovery.paper_account.PaperAccountConfig`
-
-| Field | Default | Kind | Role | Risk | Note |
-|---|---|---|---|---|---|
-| `starting_balance` | `100000` | structural | risk | LOW | Account size. |
-| `stop_points` | `10` | market-scale | exit | HIGH | Fixed 10-point stop; not scaled to volatility. |
-| `tick_value` | `0.50` | structural | instrument | LOW | MNQ dollars per tick per contract, an exchange fact. |
-| `ticks_per_point` | `4` | structural | instrument | LOW | Four ticks per point on MNQ, an exchange fact. |
-| `max_trades_per_day` | `3` | limit | risk | LOW | Daily limit from the account and safety rules; conservative by design. |
-| `max_losses_per_day` | `3` | limit | risk | LOW | Daily limit from the account and safety rules; conservative by design. |
-| `daily_loss_fraction` | `0.01` | limit | risk | LOW | Daily loss cap from the account rules. |
-| `commission` | `1.24` | cost | simulation | LOW | A broker fee. |
-| `slippage_ticks` | `1` | cost | simulation | MEDIUM | Fixed one tick; optimistic when the market is fast. |
-| `max_account_attempts` | `50` | count | risk | LOW | A search cap. |
 
 ### AccountConfig
 

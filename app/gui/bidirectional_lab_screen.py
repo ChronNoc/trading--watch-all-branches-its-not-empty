@@ -179,6 +179,31 @@ class BidirectionalLabScreen(QWidget):
         self._ready = True
         QTimer.singleShot(200, self._prefill_auto_price)
 
+    def showEvent(self, event: object) -> None:  # noqa: N802 - Qt API
+        """Refresh recorded sessions so new imports appear without restarting."""
+        super().showEvent(event)  # type: ignore[arg-type]
+        self._refresh_recorded_sessions()
+
+    def _refresh_recorded_sessions(self) -> None:
+        """Merge newly recorded/imported sessions into the picker."""
+        if not hasattr(self, "session_combo"):
+            return
+        current = self.session_combo.currentData()
+        paths = _recorded_sessions()
+        known = {str(self.session_combo.itemData(index)) for index in range(self.session_combo.count())
+                 if self.session_combo.itemData(index) is not None}
+        if paths and self.session_combo.count() == 1 and self.session_combo.itemData(0) is None:
+            self.session_combo.clear()
+            known.clear()
+        for path in paths:
+            if str(path) not in known:
+                self.session_combo.addItem(path.name, path)
+        if current is not None:
+            for index in range(self.session_combo.count()):
+                if self.session_combo.itemData(index) == current:
+                    self.session_combo.setCurrentIndex(index)
+                    break
+
     # -- quick test (the only thing most people touch) --------------------------
 
     def _build_quick_group(self) -> QGroupBox:

@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Imported days are processed in one read each, by themselves** (`app/research/import_pipeline.py`,
+  new `app/research/session_pass.py`). A day's replay labels, the entry research of both strategy
+  grids and the machine-learning rows of every stop/target size now all come from ONE replay of the
+  day; days run side by side in one pool of low-priority workers, and training reads rows stored per
+  day (`data/models/session_rows/`) instead of replaying every day again for every model. Every
+  result is byte-for-byte the same as before (checked on the five real imported days: labels, all
+  decision records, all 50 research results of both grids, the training rows and all nine model
+  verdicts); the five days take 27 minutes from nothing.
+  Nobody has to restart it: the importer and the recording backend (every 10 minutes) restart the
+  work when anything imported is unprocessed for the current code and settings, a day that keeps
+  failing is retried three times and then reported, and workers end by themselves when their parent
+  dies. Before, the backend's own research loop replayed every imported day a second time with its
+  older grid, and the shared research checkpoint could lose another writer's finished work.
+- The replay itself is several times faster with identical output: column-wise decoding, a cheaper
+  order-book update, the audit line of each event built per batch, block detection shared between
+  checks, and rejected-decision audits kept only where they are written to disk.
+- Background worker cap raised from 8 to 10 processes (70% of logical CPUs) on request.
+- **The pipeline runs and checks itself.** Besides imported days it now owns every session fit for
+  training (live recordings included); it retrains the models by itself whenever the training data or
+  the code changes (a new trainable session, a commit, a label change); after every run it checks that
+  each session has current labels and no research left waiting, and anything missing is retried
+  automatically. Every report now ends with a self-check, a scoreboard of every strategy variant over
+  all sessions after costs, the model verdicts, and a one-line verdict for each.
+- The recording backend's research loop no longer re-reads every saved result and rewrites every
+  ledger on each idle minute; it does so only when a result or an episode file changed.
+- The importer's start-up check (`--smoke`) never starts any processing of the recordings folder.
+- Overview reference screenshots refreshed for the import-results panel added to that page.
+
+### Removed
+
+- `tools/watch_training_completion.py`: the pipeline now shows its own completion notice.
+- Code that nothing in the program used, only its own tests (about 2,800 lines): the shadow pipeline
+  and its SQLite logger, the old event simulator, its metrics and synthetic events, the old ML
+  `predict`/`validation` modules, dynamic thresholds, the discovery paper account / consistency /
+  decay monitor, the unused local-LLM hook and the bidirectional lab's command-line runner. The
+  live-trading safety layer (reconciliation, kill switch, circuit breaker, dry run, order lifecycle)
+  is unused too but kept for when LIVE trading is unlocked.
+
 ### Added
 
 - **Buy Databento history from the app** (`app/importers/databento_api.py`,

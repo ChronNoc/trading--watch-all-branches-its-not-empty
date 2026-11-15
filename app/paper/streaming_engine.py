@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Mapping
 
 from app.market.state import MarketState
+from app.paper.exit_policy import widen_target
 from app.paper.execution import ExecutionConfig, MarketTick, size_intent
 from app.paper.models import (
     MNQ_TICK_SIZE,
@@ -99,15 +100,13 @@ def _widen_target(
     wins), and the real stop is never touched - so a widened target only ever
     aims for more, never fakes a level. 0 leaves the strategy's target unchanged.
     """
-    if target_reward_risk <= 0:
-        return target
-    risk = abs(entry - stop)
-    if risk <= 0:
-        return target
-    reach = target_reward_risk * risk
-    if direction == Direction.LONG:
-        return max(target, entry + reach)
-    return min(target, entry - reach)
+    return widen_target(
+        is_long=direction == Direction.LONG,
+        entry_reference=entry,
+        stop=stop,
+        structural_target=target,
+        target_reward_risk=target_reward_risk,
+    )
 
 
 @dataclass(frozen=True, slots=True)

@@ -21,6 +21,7 @@ from app.research.episode_builder import (
     EpisodeConfig,
     _dedupe_bucket,
     build_episodes,
+    build_episodes_many,
     resolve_outcome,
     write_episode_artifacts,
 )
@@ -179,6 +180,43 @@ def test_setup_deduplication_logs_duplicate_decisions(tmp_path: Path, monkeypatc
     assert duplicates[0].checks["deduplicated_setup"] is False
 
 
+def test_many_configs_decode_the_session_once_and_match_separate_replays(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every entry strategy sees identical events without rereading the parquet files."""
+    _force_direction(monkeypatch, "long")
+    session_dir = _simple_session(tmp_path, direction="long", outcome="target")
+    configs = (
+        EpisodeConfig(warmup_events=1, decision_stride=1, warmup_span_seconds=0,
+                      evaluation_interval_ms=0, depth_sample_interval_ms=0),
+        EpisodeConfig(warmup_events=1, decision_stride=2, warmup_span_seconds=0,
+                      evaluation_interval_ms=0, depth_sample_interval_ms=0),
+    )
+    expected = tuple(
+        build_episodes(session_dir, session_id=session_dir.name, provenance="REAL_DELAYED", config=config)
+        for config in configs
+    )
+    real_stream = builder_module.stream_session_events_with_stats
+    calls = 0
+
+    def counted_stream(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_stream(*args, **kwargs)
+
+    monkeypatch.setattr(builder_module, "stream_session_events_with_stats", counted_stream)
+    actual = build_episodes_many(
+        session_dir,
+        session_id=session_dir.name,
+        provenance="REAL_DELAYED",
+        configs=configs,
+    )
+
+    assert calls == 1
+    assert actual == expected
+
+
 def test_future_outcome_does_not_change_decision_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _force_direction(monkeypatch, "long")
     target_dir = _simple_session(tmp_path / "target", direction="long", outcome="target")
@@ -236,6 +274,26 @@ def test_artifacts_are_traceable_and_synthetic_is_structurally_rejected(
     synthetic = BuildResult(session_id="synthetic", provenance="SYNTHETIC", episodes=synthetic_episodes)
     write_episode_artifacts(synthetic, processed_root=processed, labels_root=labels)
     assert all(outcome.provenance != "SYNTHETIC" for outcome in load_completed_real_outcomes(processed))
+
+
+def test_imported_real_replay_is_ledger_eligible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Databento is real replay evidence, not synthetic and not live execution."""
+    _force_direction(monkeypatch, "long")
+    session_dir = _simple_session(tmp_path, direction="long", outcome="target")
+    result = build_episodes(
+        session_dir,
+        session_id=session_dir.name,
+        provenance="REAL_REPLAY",
+        config=EpisodeConfig(warmup_events=1, decision_stride=1, warmup_span_seconds=0,
+                             evaluation_interval_ms=0, depth_sample_interval_ms=0),
+    )
+
+    assert result.episodes
+    assert result.ledger_eligible_count > 0
+    assert all(episode.eligible_for_ledger for episode in result.episodes)
 
 
 def test_zero_acceptance_still_writes_honest_decisions_and_empty_labels(
@@ -471,7 +529,7 @@ def _maker_pending(direction: str = "long") -> "builder_module._Pending":
     return builder_module._Pending(
         setup_id="s", direction=direction, defended_price=Decimal("29500"),
         stop=stop, target=target, decision_ts_ns=1_000, decision_event_index=5,
-        start_event_index=1, decision_hash="h", source_hasher=hashlib.sha256(), audit_index=0)
+        start_event_index=1, decision_hash="h", audit_index=0)
 
 
 def _attempt(item, audit, state, event, cfg=_LIMIT_CFG, idx=6):  # noqa: ANN001
@@ -536,3 +594,20 @@ def test_maker_offline_require_trade_through_needs_a_through_print() -> None:
     assert _attempt(item, audit, book, _mk_trade("29499.75", 4_000), cfg=cfg) is True
     assert item.awaiting_entry is False
     assert item.entry == Decimal("29500.00")
+
+
+def test_replay_pending_uses_the_shared_dynamic_stop_policy() -> None:
+    """Historical episodes tighten stops at the same thresholds as PAPER."""
+    item = _maker_pending("long")
+    item.awaiting_entry = False
+    item.entry = Decimal("29500")
+    item.active_stop = item.stop
+    cfg = EpisodeConfig(
+        break_even_trigger_ticks=Decimal("8"),
+        break_even_lock_ticks=Decimal("2"),
+        trail_activation_ticks=Decimal("16"),
+        trail_distance_ticks=Decimal("10"),
+    )
+    builder_module._advance_dynamic_stop(item, Decimal("29504"), cfg)
+    assert item.maximum_favorable_points == Decimal("4")
+    assert item.active_stop == Decimal("29501.50")

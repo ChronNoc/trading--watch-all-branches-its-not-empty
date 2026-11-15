@@ -17,6 +17,7 @@ from app.research.research_service import (
     STATE_THROTTLED,
     ClaimRegistry,
     ResearchService,
+    run_research_session_jobs,
     run_research_job,
 )
 
@@ -77,6 +78,35 @@ def test_serial_and_parallel_results_are_identical(tmp_path: Path) -> None:
     assert r_serial.canonical_trades == r_parallel.canonical_trades
 
 
+def test_batch_reports_each_research_job_through_shared_progress(tmp_path: Path) -> None:
+    """The importer progress advances inside the long entry-research stage."""
+    _session(tmp_path / "raw", 10)
+    service = _service(tmp_path, runtime_config=ResearchRuntimeConfig(worker_count=1))
+
+    class ProgressProbe:
+        def __init__(self) -> None:
+            self.planned: list[tuple[str, int]] = []
+            self.started: list[tuple[str, int]] = []
+            self.event_counts: list[int] = []
+
+        def plan_sessions(self, jobs: list[tuple[str, int]]) -> None:
+            self.planned = jobs
+
+        def begin_session(self, label: str, completed_before: int) -> None:
+            self.started.append((label, completed_before))
+
+        def events(self, completed_in_session: int) -> None:
+            self.event_counts.append(completed_in_session)
+
+    progress = ProgressProbe()
+    service.run_batch(use_processes=False, progress=progress)
+
+    assert len(progress.planned) == 1
+    assert len(progress.started) == 1
+    assert progress.started[0][1] == 0
+    assert progress.event_counts == [1]
+
+
 def test_checkpoint_prevents_duplicate_work_and_resumes_after_restart(tmp_path: Path) -> None:
     """Completed jobs are checkpointed; a fresh service instance skips them."""
     for minute in (10, 20):
@@ -92,6 +122,55 @@ def test_checkpoint_prevents_duplicate_work_and_resumes_after_restart(tmp_path: 
 
     remaining = restarted.discover_jobs(ResearchCheckpoint.load(restarted.checkpoint_path))
     assert remaining == [], "a resumed service must not re-run completed jobs"
+
+
+def test_each_serial_job_is_saved_before_the_next_job_starts(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A crash on job two must not erase the completed evidence from job one."""
+    import app.research.research_service as module
+
+    for minute in (10, 20):
+        _session(tmp_path / "raw", minute)
+    service = _service(tmp_path, runtime_config=ResearchRuntimeConfig(worker_count=1))
+    calls = []
+
+    def fake_run(job):
+        if calls:
+            saved = json.loads(service.checkpoint_path.read_text(encoding="utf-8"))
+            assert calls[0] in saved["completed"]
+            assert (service.state_dir / "job_results" / f"{calls[0]}.json").is_file()
+        calls.append(job.key)
+        return module.JobResult(
+            job.key, job.session_id, job.candidate.config_hash,
+            job.candidate.is_canonical, (), os.getpid(),
+        )
+
+    monkeypatch.setattr(module, "run_research_job", fake_run)
+    service.run_batch(use_processes=False)
+    assert len(calls) == 2
+
+
+def test_one_session_batch_returns_one_result_per_candidate(tmp_path: Path) -> None:
+    """The process boundary preserves distinct candidate results from a shared replay."""
+    import app.research.research_service as module
+    from app.research.session_catalog import build_catalog
+
+    _session(tmp_path / "raw", 10)
+    entry = next(e for e in build_catalog(tmp_path / "raw") if e.eligible_for_order_flow_replay)
+    jobs = tuple(
+        module.ResearchJob(
+            entry.session_id, str(entry.manifest_path.parent), entry.provenance, candidate, "sig",
+        )
+        for candidate in module.DEFAULT_CANDIDATES[:2]
+    )
+
+    results = run_research_session_jobs(jobs)
+
+    assert len(results) == 2
+    assert {result.config_hash for result in results} == {job.candidate.config_hash for job in jobs}
+    assert all(result.worker_pid == os.getpid() and not result.error for result in results)
 
 
 def test_atomic_claim_is_exclusive(tmp_path: Path) -> None:
@@ -197,7 +276,8 @@ def test_idle_service_reports_capacity_without_claiming_active_workers(tmp_path:
 
     status = service.status()
     assert status.state == STATE_IDLE
-    assert status.requested_workers == 4
+    from app.runtime.background_limits import background_worker_cap
+    assert status.requested_workers == min(4, background_worker_cap(os.cpu_count()))
     assert status.active_workers == 0
     assert status.running_jobs == 0
     assert status.queued_jobs == 0
@@ -212,7 +292,8 @@ def test_completed_batch_returns_worker_counts_to_idle(tmp_path: Path) -> None:
 
     status = service.status()
     assert status.state == STATE_IDLE
-    assert status.requested_workers == 4
+    from app.runtime.background_limits import background_worker_cap
+    assert status.requested_workers == min(4, background_worker_cap(os.cpu_count()))
     assert status.active_workers == 0
     assert status.running_jobs == 0
     assert status.queued_jobs == 0
@@ -489,3 +570,131 @@ def test_delayed_feed_is_not_falsely_marked_stale_by_wall_clock() -> None:
     provider = make_receiver_health_provider(controller)
     # No fresh event timestamps at all, yet a delayed feed must not report lag.
     assert provider().lag_ms == 0
+
+
+# --- the pieces of a batch, for a caller with its own worker pool -----------------------------------
+
+
+def test_a_caller_can_run_claimed_batches_itself_and_report_them_back(tmp_path: Path) -> None:
+    for minute in (10, 20):
+        _session(tmp_path / "raw", minute)
+    service = _service(tmp_path)
+    claims = tmp_path / "state" / "claims"
+
+    checkpoint, batches = service.claim_session_batches()
+    assert [len(batch) for batch in batches] == [1, 1]
+    assert len(list(claims.glob("*.claim"))) == 2
+    assert service.claim_session_batches()[1] == ()            # claimed work is never handed out twice
+
+    assert service.commit_session_batch(checkpoint, batches[0], run_research_session_jobs(batches[0])) == 1
+    assert service.commit_session_batch(checkpoint, batches[1], None) == 0     # it never ran: given back
+    assert not list(claims.glob("*.claim"))
+    assert len(checkpoint.completed) == 1
+    service.aggregate_persisted(checkpoint)
+    assert (tmp_path / "state" / "ledgers").is_dir()
+
+    _, remaining = service.claim_session_batches()
+    assert [job.session_id for batch in remaining for job in batch] == [batches[1][0].session_id]
+
+
+def test_only_the_requested_sessions_are_claimed(tmp_path: Path) -> None:
+    for minute in (10, 20, 30):
+        _session(tmp_path / "raw", minute)
+    service = _service(tmp_path)
+    all_ids = sorted({job.session_id for job in service.discover_jobs(service._load_checkpoint())})
+
+    _, batches = service.claim_session_batches(frozenset(all_ids[:1]))
+
+    assert [job.session_id for batch in batches for job in batch] == all_ids[:1]
+    assert service.claim_session_batches(frozenset())[1] == ()
+
+
+def test_a_batch_that_is_still_running_keeps_its_claims(tmp_path: Path) -> None:
+    """A day of history replays for longer than a lease; its claim must not be taken for crashed."""
+    import time
+
+    _session(tmp_path / "raw", 10)
+    service = _service(tmp_path)
+    service.claims = ClaimRegistry(tmp_path / "state" / "claims", stale_after_seconds=0.4)
+    _, (batch,) = service.claim_session_batches()
+
+    time.sleep(0.25)
+    service.keep_claims_alive(batch)
+    time.sleep(0.25)
+    assert service.claims.recover_stale(set()) == 0            # refreshed in time: still held
+    time.sleep(0.5)
+    assert service.claims.recover_stale(set()) == 1            # left alone: taken for crashed
+
+
+# --- several writers share the research state ---------------------------------------------------
+
+
+def test_checkpoint_saves_keep_what_other_writers_saved(tmp_path: Path) -> None:
+    from app.research.auto_research import ResearchCheckpoint
+
+    path = tmp_path / "research_checkpoint.json"
+    backend, pipeline = ResearchCheckpoint.load(path), ResearchCheckpoint.load(path)   # both loaded early
+    backend.mark("finished-by-the-backend")
+    backend.save(path)
+    pipeline.mark("finished-by-the-pipeline")
+    pipeline.save(path)                         # used to overwrite the backend's key
+
+    assert ResearchCheckpoint.load(path).completed == {"finished-by-the-backend", "finished-by-the-pipeline"}
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_a_job_whose_result_was_saved_is_not_run_again_even_if_its_checkpoint_mark_was_lost(tmp_path: Path) -> None:
+    _session(tmp_path / "raw", 10)
+    service = _service(tmp_path)
+    service.run_batch(use_processes=False)
+    assert list((tmp_path / "state" / "job_results").glob("*.json"))
+
+    (tmp_path / "state" / "research_checkpoint.json").unlink()
+
+    assert service.discover_jobs(service._load_checkpoint()) == []
+
+
+def test_the_backend_loop_leaves_alone_the_days_the_import_pipeline_was_asked_to_process(tmp_path: Path) -> None:
+    for minute in (10, 20):
+        _session(tmp_path / "raw", minute)
+    service = _service(tmp_path)
+    everything = sorted({job.session_id for job in service.discover_jobs(service._load_checkpoint())})
+    queue = tmp_path / "state" / "import_pipeline_queue"
+    queue.mkdir(parents=True)
+    (queue / "request_1794649385678260600_3419ebdb.json").write_text(
+        json.dumps({"raw_root": "x", "session_ids": [everything[0]], "allow_training": True}), encoding="utf-8")
+    (queue / "request_1794649385678260601_3419ebdc.failed.json").write_text(
+        json.dumps({"raw_root": "x", "session_ids": [everything[1]], "allow_training": True}), encoding="utf-8")
+
+    backend_view = {job.session_id for job in service.discover_jobs(service._load_checkpoint())}
+    pipeline_view = {job.session_id for job in
+                     service.discover_jobs(service._load_checkpoint(), session_ids=frozenset(everything))}
+
+    assert backend_view == {everything[1]}           # a failed request does not hold a day back
+    assert pipeline_view == set(everything)          # the pipeline itself still sees its days
+
+
+def test_an_idle_cycle_rereads_the_saved_results_only_when_they_changed(tmp_path: Path, monkeypatch) -> None:
+    """The backend polls every minute while recording: an idle cycle must not redo disk work."""
+    _fake_job_result(tmp_path / "state", key="k1")
+    service = _service(tmp_path)
+    reads = []
+    real = service.load_persisted_results
+
+    def counted():  # noqa: ANN202
+        reads.append(1)
+        return real()
+
+    monkeypatch.setattr(service, "load_persisted_results", counted)
+    assert service.run_batch(use_processes=False).raw_candidate_trades == 1
+    assert service.run_batch(use_processes=False).raw_candidate_trades == 1
+    assert len(reads) == 1                               # nothing changed: the cached totals
+
+    import os
+    import time as clock
+
+    _fake_job_result(tmp_path / "state", key="k2")
+    newer = clock.time_ns() + 10_000_000_000
+    os.utime(tmp_path / "state" / "job_results" / "k2.json", ns=(newer, newer))
+    assert service.run_batch(use_processes=False).raw_candidate_trades >= 1
+    assert len(reads) == 2                               # a new result: read again

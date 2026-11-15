@@ -49,12 +49,18 @@ class CausalLevelTracker:
     _clock: tuple[date, bool, bool, bool, date] | None = field(default=None, repr=False, compare=False)
     _rth_pruned_for: date | None = field(default=None, repr=False, compare=False)
     _ib_pruned_for: date | None = field(default=None, repr=False, compare=False)
+    # The price object applied last. Most events leave the reference price alone; the same price
+    # again in the same second changes no high or low, so that repeat returns at once.
+    _last_price: Decimal | None = field(default=None, repr=False, compare=False)
 
     def observe(self, timestamp_ns: int, price: Decimal | None) -> None:
         """Apply one already-observed reference price to causal session levels."""
         if price is None:
             return
         second = timestamp_ns // 1_000_000_000
+        if price is self._last_price and second == self._clock_second:
+            return
+        self._last_price = price
         if second != self._clock_second or self._clock is None:
             local = _datetime_from_ns(timestamp_ns).astimezone(NEW_YORK)
             local_time = local.timetz().replace(tzinfo=None)

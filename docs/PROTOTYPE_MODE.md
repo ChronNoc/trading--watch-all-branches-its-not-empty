@@ -127,10 +127,6 @@ decisions the deterministic engines already made. Every agent output is labeled
   scoreboard, chronic blocker, narrated decision log, questions to verify by
   eye) under `data/prototype/reports/{date}/ai_review_*.md`.
 
-Optional: if a free local [Ollama](https://ollama.com) server is running on
-`127.0.0.1:11434`, `app/agents/llm_backend.py` can rephrase agent text through a
-local model. Nothing requires it; every agent has a deterministic fallback.
-
 ## Consistency Toolkit
 
 Everything below runs offline and free, inside the prototype itself.

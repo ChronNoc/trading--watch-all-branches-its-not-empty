@@ -2,9 +2,9 @@
 
 When a session finalizes cleanly, its episodes should be built automatically in
 the background - but never for an active recording, and never twice for the same
-inputs. A build is keyed by ``(session_id, source-file hashes, builder version,
-strategy version)``; if the persisted build summary already matches that key,
-the session is skipped. Build status and any error are persisted so a failure is
+inputs. A build is keyed by the session, source hashes, code versions, entry mode,
+and replay policy; if the persisted build summary already matches that key, the
+session is skipped. Build status and any error are persisted so a failure is
 visible and does not silently vanish.
 
 This module is deliberately thread-agnostic at its core: :func:`run_pending_builds`
@@ -15,39 +15,58 @@ runs it on a daemon thread so the GUI stays responsive.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.paper.options import read_entry_settings
+from app.paper.options import (
+    read_entry_settings,
+    read_scalping_cadence,
+    read_stop_settings,
+    read_strategy_profile,
+    read_target_reward_risk,
+)
 from app.research.episode_builder import (
     BUILDER_VERSION,
     STRATEGY_VERSION,
+    BuildResult,
     EpisodeConfig,
     _source_hashes,
     build_episodes,
     entry_mode_tag,
+    replay_policy_tag,
     write_episode_artifacts,
 )
 from app.research.session_catalog import SessionEntry, build_catalog
 
-# The offline build matches the LIVE paper engine's entry mode, so training
-# labels use the same fill economics (taker vs passive maker) the engine trades
-# with. Only the entry settings are read here; all other builder parameters keep
-# their defaults.
+# The offline build matches PAPER's strategy profile, entry mode, and exit policy
+# so training labels use the same deterministic rules. Account/governor gates are
+# intentionally separate: episodes measure each accepted signal independently.
 PRODUCTION_CONFIG = Path("config/production_config.yaml")
 
 
 def _episode_config() -> EpisodeConfig:
-    """Return the offline EpisodeConfig with the configured entry fill mode."""
-    return EpisodeConfig(**read_entry_settings(PRODUCTION_CONFIG))  # type: ignore[arg-type]
+    """Return replay settings that match PAPER's profile and exit policy."""
+    settings: dict[str, object] = {
+        **read_entry_settings(PRODUCTION_CONFIG),
+        **read_stop_settings(PRODUCTION_CONFIG),
+    }
+    cadence = read_scalping_cadence(PRODUCTION_CONFIG)
+    settings["strategy_profile"] = read_strategy_profile(PRODUCTION_CONFIG)
+    settings["target_reward_risk"] = read_target_reward_risk(PRODUCTION_CONFIG)
+    settings["timeout_seconds"] = int(cadence["time_stop_seconds"])
+    settings.update(cadence)
+    return EpisodeConfig(**settings)  # type: ignore[arg-type]
 
 OUTCOME_BUILT = "built"
 OUTCOME_SKIPPED_UP_TO_DATE = "skipped_up_to_date"
 OUTCOME_SKIPPED_ACTIVE = "skipped_active"
 OUTCOME_SKIPPED_INELIGIBLE = "skipped_ineligible"
+OUTCOME_SKIPPED_BUSY = "skipped_busy"
 OUTCOME_FAILED = "failed"
 
 
@@ -65,20 +84,21 @@ class BuildStatus:
 
 def build_signature(session_dir: Path) -> dict[str, object]:
     """Return the idempotency signature for a session's current inputs."""
+    config = _episode_config()
     return {
         "source_file_hashes": _source_hashes(session_dir),
         "builder_version": BUILDER_VERSION,
         "strategy_version": STRATEGY_VERSION,
-        "entry_mode": entry_mode_tag(_episode_config()),
+        "entry_mode": entry_mode_tag(config),
+        "replay_policy": replay_policy_tag(config),
     }
 
 
 def needs_build(session_id: str, session_dir: Path, processed_root: Path) -> tuple[bool, str]:
     """Return (needs_build, reason) by comparing current inputs to the last build.
 
-    A rebuild is required when there is no prior summary, or when the source
-    hashes, builder version, or strategy version have changed. Unchanged inputs
-    are skipped so repeated runs do no redundant work.
+    A rebuild is required when there is no prior summary or any source, code,
+    entry, profile, or exit-policy input changed. Unchanged inputs are skipped.
     """
     summary_path = processed_root / f"{session_id}.build.json"
     if not summary_path.is_file():
@@ -98,6 +118,8 @@ def needs_build(session_id: str, session_dir: Path, processed_root: Path) -> tup
         return True, "source data changed"
     if prior.get("entry_mode") != signature["entry_mode"]:
         return True, "entry mode changed"
+    if prior.get("replay_policy") != signature["replay_policy"]:
+        return True, "replay policy changed"
     return False, "up to date"
 
 
@@ -108,27 +130,118 @@ def build_finalized_session(
     labels_root: Path,
 ) -> BuildStatus:
     """Build one session's episodes if needed; never touch an active recording."""
+    with session_build(entry, processed_root) as plan:
+        if isinstance(plan, BuildStatus):
+            return plan
+        try:
+            result = build_episodes(entry.manifest_path.parent, session_id=entry.session_id,
+                                    provenance=entry.provenance, config=_episode_config())
+            return record_build(result, plan, processed_root=processed_root, labels_root=labels_root)
+        except Exception as exc:  # noqa: BLE001 - persist any failure, do not crash the worker
+            return record_build_failure(entry.session_id, plan, exc, processed_root=processed_root)
+
+
+@contextmanager
+def session_build(entry: SessionEntry, processed_root: Path):
+    """Decide whether a session needs its episodes built, holding its build lock meanwhile.
+
+    Yields a final :class:`BuildStatus` when there is nothing to build (an active recording, an
+    ineligible session, another builder at work, or an up-to-date build), otherwise the reason a
+    build is required: the caller then replays the session with ``_episode_config()`` and hands
+    the result to :func:`record_build` (or the error to :func:`record_build_failure`) before
+    leaving the block.
+    """
     if entry.active or not entry.finalized:
-        return BuildStatus(entry.session_id, OUTCOME_SKIPPED_ACTIVE, "session is active/not finalized")
+        yield BuildStatus(entry.session_id, OUTCOME_SKIPPED_ACTIVE, "session is active/not finalized")
+        return
     if not entry.eligible_for_analysis:
-        return BuildStatus(entry.session_id, OUTCOME_SKIPPED_INELIGIBLE, "not analysis-eligible")
+        yield BuildStatus(entry.session_id, OUTCOME_SKIPPED_INELIGIBLE, "not analysis-eligible")
+        return
     session_dir = entry.manifest_path.parent
-    required, reason = needs_build(entry.session_id, session_dir, processed_root)
-    if not required:
-        return BuildStatus(entry.session_id, OUTCOME_SKIPPED_UP_TO_DATE, reason)
-    try:
-        result = build_episodes(session_dir, session_id=entry.session_id,
-                                provenance=entry.provenance, config=_episode_config())
-        write_episode_artifacts(result, processed_root=processed_root, labels_root=labels_root)
-        _write_status(processed_root, entry.session_id, OUTCOME_BUILT, reason, error="")
-        return BuildStatus(
-            entry.session_id, OUTCOME_BUILT, reason,
-            completed=result.completed, accepted=result.accepted_candidates,
+    with _session_build_lock(processed_root, entry.session_id) as acquired:
+        if not acquired:
+            yield BuildStatus(entry.session_id, OUTCOME_SKIPPED_BUSY, "another automatic builder owns this session")
+            return
+        required, reason = needs_build(entry.session_id, session_dir, processed_root)
+        if required:
+            yield reason
+            return
+        # Idempotent does not mean empty: surface the already-built evidence
+        # in import progress/reports instead of replacing its counts with 0.
+        summary_path = processed_root / f"{entry.session_id}.build.json"
+        try:
+            prior = json.loads(summary_path.read_text(encoding="utf-8"))
+            completed = int(prior.get("completed", 0) or 0)
+            accepted = int(prior.get("accepted_candidates", 0) or 0)
+        except (OSError, json.JSONDecodeError, AttributeError, TypeError, ValueError):
+            completed = accepted = 0
+        yield BuildStatus(
+            entry.session_id,
+            OUTCOME_SKIPPED_UP_TO_DATE,
+            reason,
+            completed=completed,
+            accepted=accepted,
         )
-    except Exception as exc:  # noqa: BLE001 - persist any failure, do not crash the worker
-        detail = f"{type(exc).__name__}: {exc}"
-        _write_status(processed_root, entry.session_id, OUTCOME_FAILED, reason, error=detail, tb=traceback.format_exc())
-        return BuildStatus(entry.session_id, OUTCOME_FAILED, reason, error=detail)
+
+
+def record_build(result: "BuildResult", reason: str, *, processed_root: Path, labels_root: Path) -> BuildStatus:
+    """Write a finished build's artifacts and status (inside the session's ``session_build`` block)."""
+    write_episode_artifacts(result, processed_root=processed_root, labels_root=labels_root)
+    _write_status(processed_root, result.session_id, OUTCOME_BUILT, reason, error="")
+    return BuildStatus(
+        result.session_id, OUTCOME_BUILT, reason,
+        completed=result.completed, accepted=result.accepted_candidates,
+    )
+
+
+def record_build_failure(session_id: str, reason: str, error: BaseException, *, processed_root: Path) -> BuildStatus:
+    """Persist a failed build so it is visible and does not silently vanish."""
+    detail = f"{type(error).__name__}: {error}"
+    trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    _write_status(processed_root, session_id, OUTCOME_FAILED, reason, error=detail, tb=trace)
+    return BuildStatus(session_id, OUTCOME_FAILED, reason, error=detail)
+
+
+@contextmanager
+def _session_build_lock(processed_root: Path, session_id: str):
+    """Hold a crash-safe OS lock so importer and backend never rebuild together."""
+    processed_root.mkdir(parents=True, exist_ok=True)
+    path = processed_root / f"{session_id}.build.lock"
+    handle = path.open("a+b")
+    acquired = False
+    try:
+        if path.stat().st_size == 0:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except (OSError, BlockingIOError):
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                handle.seek(0)
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
 
 
 def run_pending_builds(

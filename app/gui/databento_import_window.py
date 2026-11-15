@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import json
 from collections.abc import Callable, Sequence
 from decimal import Decimal
 from pathlib import Path
@@ -73,6 +74,12 @@ from app.importers.databento_key import (
     load_api_key,
     save_api_key,
 )
+from app.machine_learning.training_progress import read_training_progress
+from app.research.import_pipeline import (
+    enqueue_import_pipeline,
+    ensure_import_pipeline,
+    progress_path_for,
+)
 
 DEFAULT_OUT_ROOT = Path("data/raw")
 HISTORY_CHOICES = (("Last trading day", 1), ("Last 5 trading days (a week)", 5),
@@ -90,6 +97,35 @@ _RESULT_TEXT = {
 }
 _EMPTY_ROW = ("—", "no files imported yet", "—", "—")
 _FILE_FILTER = "Databento files (*.csv *.csv.zst *.csv.gz *.zip);;All files (*)"
+
+
+def _existing_databento_results(raw_root: Path) -> list[ImportResult]:
+    """Load imported Databento sessions so Results survives window restarts."""
+    results: list[ImportResult] = []
+    if not raw_root.is_dir():
+        return results
+    for manifest_path in sorted(raw_root.glob("*/session_*__databento/session_manifest.json")):
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        session_dir = manifest_path.parent
+        counts = manifest.get("event_counts") if isinstance(manifest, dict) else {}
+        counts = counts if isinstance(counts, dict) else {}
+        training_ok = bool(manifest.get("valid_for_real_training", False))
+        replay_ok = bool(manifest.get("valid_for_order_flow_replay", False))
+        results.append(ImportResult(
+            "duplicate",
+            session_dir,
+            "Already imported and available to the automatic pipeline.",
+            day=manifest_path.parent.parent.name,
+            session_id=str(manifest.get("session_id") or session_dir.name),
+            session_dir=session_dir,
+            stats={"trades": int(counts.get("trades", 0) or 0)},
+            replay_ok=replay_ok,
+            training_ok=training_ok,
+        ))
+    return results
 
 
 class _ImportWorker(QThread):
@@ -283,15 +319,16 @@ def _result_text(result: ImportResult) -> str:
 class DatabentoImportScreen(DashboardScreen):
     """Drop Databento files here; every day in them becomes a replayable session."""
 
-    def __init__(self, out_root: Path = DEFAULT_OUT_ROOT) -> None:
+    def __init__(self, out_root: Path = DEFAULT_OUT_ROOT, *, auto_pipeline: bool = True) -> None:
         super().__init__(
             "screen_databento_import", "Import Databento data",
             "Drop your Databento files here, or buy and download them below. Every day in them becomes a "
             "recorded session you can replay. Your original files are only read, never changed.",
         )
         self._out_root = Path(out_root)
+        self._auto_pipeline = bool(auto_pipeline)
         self._worker: _ImportWorker | None = None
-        self._results: list[ImportResult] = []
+        self._results: list[ImportResult] = _existing_databento_results(self._out_root)
         self._note = ""
         # Download from Databento: the key is the user's own, typed by them; tests swap the factory.
         self.client_factory: ClientFactory = HistoricalClient
@@ -326,10 +363,12 @@ class DatabentoImportScreen(DashboardScreen):
         add.body.addLayout(buttons)
         self.training_option = QCheckBox("Let machine learning train on this data")
         self.training_option.setObjectName("import_allow_training")
+        self.training_option.setChecked(True)
         add.body.addWidget(self.training_option)
         training_note = QLabel(
-            "Off by default. Imported data can always be replayed and analysed; tick this only if you want "
-            "models trained on it. Imported order books show 10 price levels, live recordings up to 20."
+            "On by default for the automatic OFFLINE pipeline. Imported data can always be replayed and analysed; "
+            "untick this to skip model training. No model is promoted to PAPER, DEMO, or LIVE automatically. "
+            "Imported order books show 10 price levels, live recordings up to 20."
         )
         training_note.setObjectName("import_training_note")
         training_note.setWordWrap(True)
@@ -405,7 +444,7 @@ class DatabentoImportScreen(DashboardScreen):
         state_row.addWidget(self.state_badge, 0, Qt.AlignmentFlag.AlignVCenter)  # keep the pill its own height
         state_row.addWidget(self.status_line, 1)
         progress.body.addLayout(state_row)
-        self.rows_meter = MetricMeter("Rows", "import_rows_meter")
+        self.rows_meter = MetricMeter("Rows / automatic pipeline", "import_rows_meter")
         progress.body.addWidget(self.rows_meter)
         self.content_layout.addWidget(progress)
 
@@ -439,6 +478,19 @@ class DatabentoImportScreen(DashboardScreen):
 
         self._show_key()
         self._set_idle()
+        if self._results:
+            self.summary.setText(
+                f"{len(self._results)} existing Databento session(s) found. "
+                "They remain available after this window closes."
+            )
+            self._update_tiles()
+        self._pipeline_timer = QTimer(self)
+        self._pipeline_timer.setInterval(1000)
+        self._pipeline_timer.timeout.connect(self._refresh_pipeline_progress)
+        self._pipeline_timer.start()
+        if self._auto_pipeline:
+            ensure_import_pipeline(self._out_root)
+        QTimer.singleShot(0, self._refresh_pipeline_progress)
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt API
         super().showEvent(event)
@@ -621,6 +673,7 @@ class DatabentoImportScreen(DashboardScreen):
             if imported:
                 self.results_table.set_rows(self._table_rows())
                 self._update_tiles()
+                self._queue_automatic_pipeline(imported)
             return
         if not files:
             self._set_idle()
@@ -768,6 +821,44 @@ class DatabentoImportScreen(DashboardScreen):
         self.summary.setText(", ".join(parts) + "." + (f" {note}" if note else ""))
         self.results_table.set_rows(self._table_rows())
         self._sync_summary()
+        self._queue_automatic_pipeline(results)
+
+    def _queue_automatic_pipeline(self, results: Sequence[ImportResult]) -> None:
+        """Continue imported sessions through replay, research, training, and reports."""
+        if not self._auto_pipeline:
+            return
+        imported = [item for item in results if item.status == "imported" and item.session_id]
+        if not imported:
+            return
+        allow_training = any(bool(item.training_ok) for item in imported)
+        request = enqueue_import_pipeline(
+            self._out_root,
+            [item.session_id for item in imported],
+            allow_training=allow_training,
+        )
+        if request is not None:
+            self.state_badge.set_status("QUEUED", "neutral")
+            self.status_line.setText(
+                "Import finished. Replay labels, entry research, offline training, and reports are queued automatically."
+            )
+
+    def _refresh_pipeline_progress(self) -> None:
+        """Mirror persistent automatic-pipeline progress in this page's Progress card."""
+        if self.running:
+            return
+        view = read_training_progress(progress_path_for(self._out_root))
+        if view is None:
+            return
+        if view.state == "running":
+            self.state_badge.set_status("TRAINING", "neutral")
+        elif view.state == "finished":
+            self.state_badge.set_status("PIPELINE FINISHED", "ok")
+        elif view.state == "failed":
+            self.state_badge.set_status("PIPELINE FAILED", "fail")
+        else:
+            self.state_badge.set_status("PIPELINE STOPPED", "warn")
+        self.status_line.setText(view.headline + (f" — {view.detail}" if view.detail else ""))
+        self.rows_meter.set_fraction(view.fraction, f"{view.fraction:.0%}")
 
     # -- internals ----------------------------------------------------------------------------
 
@@ -866,6 +957,7 @@ class DatabentoImportWindow(QMainWindow):
         out_root: Path = DEFAULT_OUT_ROOT,
         initial_paths: Sequence[Path] = (),
         theme: str = "dark",
+        auto_pipeline: bool = True,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Import Databento data")
@@ -879,7 +971,7 @@ class DatabentoImportWindow(QMainWindow):
         layout = QVBoxLayout(root)
         layout.setContentsMargins(dt.SPACE_MD, dt.SPACE_SM, dt.SPACE_MD, dt.SPACE_XS)
         layout.setSpacing(dt.SPACE_XS)
-        self.page = DatabentoImportScreen(out_root)
+        self.page = DatabentoImportScreen(out_root, auto_pipeline=auto_pipeline)
         layout.addWidget(self.page, 1)
         self.setCentralWidget(root)
         self.apply_theme(theme)

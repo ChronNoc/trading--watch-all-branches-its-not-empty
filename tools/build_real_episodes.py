@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from app.research.causal_context import CausalLevelTracker
+from app.research.build_orchestrator import _episode_config
 from app.research.episode_builder import BuildResult, build_episodes, write_episode_artifacts
 from app.research.session_catalog import build_catalog
 
@@ -29,9 +30,15 @@ def build_all(
     raw_root: Path,
     processed_root: Path,
     labels_root: Path,
+    *,
+    config: "EpisodeConfig | None" = None,
+    session_ids: frozenset[str] | None = None,
 ) -> tuple[list[BuildResult], Counter[str]]:
     """Build episodes for every eligible finalized session; return results."""
+    from app.research.episode_builder import EpisodeConfig
+
     catalog = build_catalog(raw_root)
+    replay_config = config or EpisodeConfig()
     results: list[BuildResult] = []
     rejected_totals: Counter[str] = Counter()
     level_tracker = CausalLevelTracker()
@@ -40,11 +47,14 @@ def build_all(
             continue  # never open an actively-recording session
         if not entry.eligible_for_order_flow_replay:
             continue
+        if session_ids is not None and entry.session_id not in session_ids:
+            continue
         session_dir = entry.manifest_path.parent
         result = build_episodes(
             session_dir,
             session_id=entry.session_id,
             provenance=entry.provenance,
+            config=replay_config,
             level_tracker=level_tracker,
         )
         write_episode_artifacts(result, processed_root=processed_root, labels_root=labels_root)
@@ -59,12 +69,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--raw-root", type=Path, default=DEFAULT_RAW_ROOT)
     parser.add_argument("--processed-root", type=Path, default=DEFAULT_PROCESSED_ROOT)
     parser.add_argument("--labels-root", type=Path, default=DEFAULT_LABELS_ROOT)
+    parser.add_argument(
+        "--session-id",
+        action="append",
+        default=None,
+        help="build only this exact session ID (repeat for multiple sessions)",
+    )
     args = parser.parse_args(argv)
     from app.runtime.background_limits import apply_background_limits
 
     apply_background_limits()   # one thread, below-normal priority: slow, never overloads the PC
 
-    results, rejected = build_all(args.raw_root, args.processed_root, args.labels_root)
+    results, rejected = build_all(
+        args.raw_root,
+        args.processed_root,
+        args.labels_root,
+        config=_episode_config(),
+        session_ids=frozenset(args.session_id) if args.session_id else None,
+    )
 
     eligible_sessions = len(results)
     evaluations = sum(r.evaluations for r in results)

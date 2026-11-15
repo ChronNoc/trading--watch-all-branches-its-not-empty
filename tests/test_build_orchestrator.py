@@ -7,6 +7,9 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+
+import app.research.build_orchestrator as orchestrator
 from app.database.recorder import MarketSessionRecorder
 from app.research.build_orchestrator import (
     OUTCOME_BUILT,
@@ -53,7 +56,9 @@ def test_first_run_builds_then_second_run_is_idempotent(tmp_path: Path) -> None:
 
     # Nothing changed -> the second run must skip, not rebuild.
     second = run_pending_builds(raw, processed, labels)
-    assert all(s.outcome == OUTCOME_SKIPPED_UP_TO_DATE for s in second if s.session_id == built[0].session_id)
+    skipped = next(s for s in second if s.session_id == built[0].session_id)
+    assert skipped.outcome == OUTCOME_SKIPPED_UP_TO_DATE
+    assert (skipped.accepted, skipped.completed) == (built[0].accepted, built[0].completed)
 
 
 def test_active_session_is_never_built(tmp_path: Path) -> None:
@@ -113,3 +118,46 @@ def test_entry_mode_change_forces_rebuild(tmp_path: Path) -> None:
 
     required, reason = needs_build(entry.session_id, entry.manifest_path.parent, processed)
     assert required and "entry mode" in reason
+
+
+def test_replay_policy_change_forces_rebuild(tmp_path: Path) -> None:
+    """Changing profile or exit rules invalidates historical labels."""
+    raw, processed, labels = tmp_path / "raw", tmp_path / "processed", tmp_path / "labels"
+    _finalized_session(raw)
+    run_pending_builds(raw, processed, labels)
+    entry = next(e for e in build_catalog(raw) if not e.active and e.eligible_for_analysis)
+    summary_path = processed / f"{entry.session_id}.build.json"
+    prior = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert prior["replay_policy"]
+    prior["replay_policy"] = "stale-policy"
+    summary_path.write_text(json.dumps(prior), encoding="utf-8")
+
+    required, reason = needs_build(entry.session_id, entry.manifest_path.parent, processed)
+    assert required and "replay policy" in reason
+
+
+def test_episode_config_reads_the_paper_profile_and_exit_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Automatic replay uses the same profile and exit settings as PAPER."""
+    config = tmp_path / "production.yaml"
+    config.write_text(
+        "paper_strategy_profile: relaxed\n"
+        "paper_target_reward_risk: 2.0\n"
+        "paper_break_even_trigger_ticks: 8\n"
+        "paper_break_even_lock_ticks: 2\n"
+        "paper_trail_activation_ticks: 16\n"
+        "paper_trail_distance_ticks: 10\n"
+        "paper_time_stop_seconds: 60\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(orchestrator, "PRODUCTION_CONFIG", config)
+    replay = orchestrator._episode_config()
+    assert replay.strategy_profile == "relaxed"
+    assert replay.target_reward_risk == Decimal("2.0")
+    assert replay.break_even_trigger_ticks == Decimal("8")
+    assert replay.break_even_lock_ticks == Decimal("2")
+    assert replay.trail_activation_ticks == Decimal("16")
+    assert replay.trail_distance_ticks == Decimal("10")
+    assert replay.timeout_seconds == 60

@@ -33,7 +33,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
-from app.research.episode_builder import BUILDER_VERSION, STRATEGY_VERSION, EpisodeConfig, build_episodes
+from app.research.episode_builder import (
+    BUILDER_VERSION,
+    STRATEGY_VERSION,
+    BuildResult,
+    EpisodeConfig,
+    build_episodes,
+    build_episodes_many,
+)
 
 # Default coarse buckets for deciding whether two candidate trades are the SAME
 # underlying setup: same session + direction, within one minute, within a small
@@ -54,25 +61,48 @@ class CandidateConfig:
     absorption_volume_minimum: Decimal = Decimal("400")
     decision_stride: int = 25
     timeout_seconds: int = 900
+    strategy_profile: str = "canonical"
+    target_reward_risk: Decimal = Decimal("0")
+    break_even_trigger_ticks: Decimal = Decimal("0")
+    break_even_lock_ticks: Decimal = Decimal("0")
+    trail_activation_ticks: Decimal = Decimal("0")
+    trail_distance_ticks: Decimal = Decimal("0")
     label: str = "canonical"
     is_canonical: bool = False
 
     @property
     def config_hash(self) -> str:
         """Return a stable 16-char hash over the immutable configuration."""
-        payload = json.dumps(
-            {
-                "strategy_version": self.strategy_version,
-                "stop_buffer_points": str(self.stop_buffer_points),
-                "fixed_slippage_ticks": str(self.fixed_slippage_ticks),
-                "large_block_minimum": str(self.large_block_minimum),
-                "absorption_volume_minimum": str(self.absorption_volume_minimum),
-                "decision_stride": self.decision_stride,
-                "timeout_seconds": self.timeout_seconds,
-                "builder_version": BUILDER_VERSION,
-            },
-            sort_keys=True,
-        )
+        fields: dict[str, object] = {
+            "strategy_version": self.strategy_version,
+            "stop_buffer_points": str(self.stop_buffer_points),
+            "fixed_slippage_ticks": str(self.fixed_slippage_ticks),
+            "large_block_minimum": str(self.large_block_minimum),
+            "absorption_volume_minimum": str(self.absorption_volume_minimum),
+            "decision_stride": self.decision_stride,
+            "timeout_seconds": self.timeout_seconds,
+            "builder_version": BUILDER_VERSION,
+        }
+        # Preserve historical candidate IDs for the original canonical policy;
+        # policy fields enter the identity only when an automatic PAPER-parity
+        # candidate actually differs from those legacy defaults.
+        if (
+            self.strategy_profile != "canonical"
+            or self.target_reward_risk != 0
+            or self.break_even_trigger_ticks != 0
+            or self.break_even_lock_ticks != 0
+            or self.trail_activation_ticks != 0
+            or self.trail_distance_ticks != 0
+        ):
+            fields.update({
+                "strategy_profile": self.strategy_profile,
+                "target_reward_risk": str(self.target_reward_risk),
+                "break_even_trigger_ticks": str(self.break_even_trigger_ticks),
+                "break_even_lock_ticks": str(self.break_even_lock_ticks),
+                "trail_activation_ticks": str(self.trail_activation_ticks),
+                "trail_distance_ticks": str(self.trail_distance_ticks),
+            })
+        payload = json.dumps(fields, sort_keys=True)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     def to_episode_config(self) -> EpisodeConfig:
@@ -84,6 +114,12 @@ class CandidateConfig:
             timeout_seconds=self.timeout_seconds,
             large_block_minimum=self.large_block_minimum,
             absorption_volume_minimum=self.absorption_volume_minimum,
+            strategy_profile=self.strategy_profile,
+            target_reward_risk=self.target_reward_risk,
+            break_even_trigger_ticks=self.break_even_trigger_ticks,
+            break_even_lock_ticks=self.break_even_lock_ticks,
+            trail_activation_ticks=self.trail_activation_ticks,
+            trail_distance_ticks=self.trail_distance_ticks,
         )
 
 
@@ -267,17 +303,18 @@ class ResearchRuntimeConfig:
 def resolve_worker_count(hardware: HardwareProfile, config: ResearchRuntimeConfig) -> int:
     """Resolve the desired worker count.
 
-    By default a small fixed number (``BACKGROUND_MAX_WORKERS``), not one per CPU: on 2026-11-09
-    one worker per logical CPU (15 of 16) ran for hours and the PC powered off. An explicit
-    ``worker_count`` or the high-performance switch (user choices) still decide.
+    Every mode, including an explicit worker count or the legacy high-performance
+    switch, is clamped to the global background CPU ceiling.  The normal fixed cap is
+    smaller still, so offline work cannot take over the desktop.
     """
     from app.runtime.background_limits import background_worker_cap
 
+    ceiling = background_worker_cap(hardware.cpu_cores)
     if config.worker_count is not None:
-        return max(1, min(config.worker_count, hardware.cpu_cores))
+        return max(1, min(config.worker_count, ceiling))
     if config.high_performance:
-        return max(1, hardware.cpu_cores)
-    return background_worker_cap(hardware.cpu_cores)
+        return ceiling
+    return ceiling
 
 
 # --- Receiver-priority throttling ---------------------------------------------
@@ -326,7 +363,29 @@ def default_evaluator(session: SessionRef, candidate: CandidateConfig) -> list[A
         session_id=session.session_id,
         provenance=session.provenance,
         config=candidate.to_episode_config(),
+        keep_rejected_decisions=False,      # research reads the episodes, not the audit trail
     )
+    return _accepted_setups(result, candidate)
+
+
+def default_evaluator_many(
+    session: SessionRef,
+    candidates: Sequence[CandidateConfig],
+) -> tuple[list[AcceptedSetup], ...]:
+    """Evaluate all candidates while decoding the session event stream once."""
+    ordered = tuple(candidates)
+    results = build_episodes_many(
+        session.session_dir,
+        session_id=session.session_id,
+        provenance=session.provenance,
+        configs=tuple(candidate.to_episode_config() for candidate in ordered),
+        keep_rejected_decisions=False,      # research reads the episodes, not the audit trail
+    )
+    return tuple(_accepted_setups(result, candidate) for result, candidate in zip(results, ordered))
+
+
+def _accepted_setups(result: BuildResult, candidate: CandidateConfig) -> list[AcceptedSetup]:
+    """Convert eligible built episodes into the stable research ledger schema."""
     setups: list[AcceptedSetup] = []
     for episode in result.episodes:
         if not episode.eligible_for_ledger:
@@ -455,9 +514,16 @@ class ResearchCheckpoint:
         self.completed.add(key)
 
     def save(self, path: Path) -> None:
-        """Atomically persist the checkpoint."""
+        """Atomically persist the checkpoint, keeping every key already saved by anyone.
+
+        Several writers share one file (the recording backend's research loop and the import
+        pipeline, each with its own copy loaded earlier). Keys are only ever added, so the file
+        becomes the union of what is on disk and what this copy knows; writing this copy alone
+        would erase the others' completed work and have it replayed for hours.
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        self.completed |= ResearchCheckpoint.load(path).completed
+        tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps({"completed": sorted(self.completed)}, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
 

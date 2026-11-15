@@ -14,6 +14,7 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 DEFAULT_PROGRESS_PATH = Path("runtime/training_progress.json")
@@ -30,8 +31,15 @@ _REPLACE_RETRY_SECONDS = 0.05
 class TrainingProgress:
     """Written by a training run: sizes (candidates) -> sessions -> events."""
 
-    def __init__(self, path: Path = DEFAULT_PROGRESS_PATH, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        path: Path = DEFAULT_PROGRESS_PATH,
+        *,
+        clock: Callable[[], float] = time.time,
+        mirror_path: Path | None = None,
+    ) -> None:
         self.path = Path(path)
+        self.mirror_path = Path(mirror_path) if mirror_path is not None else None
         self._clock = clock
         self._started = clock()
         self._last_write = 0.0
@@ -76,6 +84,34 @@ class TrainingProgress:
         """Events replayed so far in the current session (cheap to call often)."""
         self._state["events_done"] = int(self._state["events_before_session"]) + max(0, done_in_session)
         self._write()
+
+    def heartbeat(self) -> None:
+        """Prove that a long-running stage is alive without changing its progress."""
+        self._write(force=True)
+
+    def overall(self, headline: str, fraction: float) -> None:
+        """State the headline and the share of the WHOLE run that is done.
+
+        For a run that is not "sizes x events" (the import pipeline replays many sessions side by
+        side, then trains): it knows its own progress better than the size/session counters do.
+        The classic counters are set to say the same, so a window still running older code (which
+        reads only those) shows the same share and the headline as its label.
+        """
+        share = min(1.0, max(0.0, float(fraction)))
+        self._state.update(
+            headline=str(headline), fraction=share,
+            candidates_total=1, candidate_index=1, candidate_label=str(headline), stage="building data",
+            sessions_total=0, session_index=0, events_total=1000, events_before_session=0,
+            events_done=round(min(1.0, share / 0.97) * 1000),
+        )
+        self._write(force=True)
+
+    def note_result(self, label: str, result: str) -> None:
+        """Add one finished piece of work to the results list without moving the size counters."""
+        results = list(self._state["results"])  # type: ignore[arg-type]
+        results.append({"size": label, "result": result})
+        self._state["results"] = results
+        self._write(force=True)
 
     def stage(self, name: str) -> None:
         """A later stage of the current size: "training", "validating"."""
@@ -123,10 +159,50 @@ class TrainingProgress:
         for attempt in range(_REPLACE_ATTEMPTS):
             try:
                 os.replace(temporary, self.path)
+                self._write_mirror()
                 return
             except OSError:
                 if attempt + 1 < _REPLACE_ATTEMPTS:
                     time.sleep(_REPLACE_RETRY_SECONDS)
+
+    def _write_mirror(self) -> None:
+        """Publish incremental human-readable results to the Reports tab."""
+        if self.mirror_path is None:
+            return
+        total = max(1, int(self._state["candidates_total"]))
+        index = int(self._state["candidate_index"])
+        results = tuple(self._state.get("results") or ())
+        headline = str(self._state.get("headline") or "")
+        lines = [
+            "# Automatic import pipeline — current progress",
+            "",
+            "Provenance: REAL_REPLAY. Offline/shadow-only; LIVE trading remains locked.",
+            "",
+            f"- Status: {self._state['status']}",
+            *((f"- Now: {headline}", f"- Done: {float(self._state.get('fraction') or 0.0):.0%}") if headline else (
+                f"- Stage: {self._state['stage']}",
+                f"- Current step: {index} of {total}",
+                f"- Current work: {self._state['candidate_label']}",
+            )),
+            f"- Message: {self._state['message'] or 'working'}",
+            "",
+            "## Completed results",
+            "",
+        ]
+        lines.extend(
+            f"- {item.get('size')}: {item.get('result')}"
+            for item in results
+            if isinstance(item, dict)
+        )
+        if not results:
+            lines.append("- None yet.")
+        temporary = self.mirror_path.with_name(self.mirror_path.name + ".tmp")
+        try:
+            self.mirror_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(temporary, self.mirror_path)
+        except OSError:
+            temporary.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +242,10 @@ def read_training_progress(
     if stage in ("training", "validating"):
         within = 1.0
     fraction = 1.0 if status == "finished" else min(1.0, max(0.0, ((max(index, 1) - 1) + within * 0.97) / total))
+    stated_headline = state.get("headline")
+    stated_fraction = state.get("fraction")
+    if isinstance(stated_fraction, (int, float)) and not isinstance(stated_fraction, bool) and status != "finished":
+        fraction = min(1.0, max(0.0, float(stated_fraction)))     # the run stated its own overall progress
     results = tuple(f"{item.get('size')}: {item.get('result')}" for item in state.get("results") or []
                     if isinstance(item, dict))
     if status == "running" and now - updated > STALE_AFTER_SECONDS:
@@ -182,11 +262,24 @@ def read_training_progress(
     where = (f"building data: session {session} of {sessions}" if stage == "building data" and sessions
              else stage or "starting")
     headline = f"Model {max(index, 1)} of {total}" + (f" ({label})" if label else "") + f" - {where}"
+    if isinstance(stated_headline, str) and stated_headline:
+        headline = stated_headline
     elapsed = max(0.0, now - started)
     if fraction >= 0.02 and elapsed > 0:
         left = elapsed / fraction * (1 - fraction)
         eta = f"about {int(left // 3600)} h {int(left % 3600 // 60)} min left" if left >= 3600 else \
             f"about {max(1, int(left // 60))} min left"
+        # Adding to an aware epoch also works for synthetic near-1970 clocks on
+        # Windows, where ``datetime.fromtimestamp`` rejects negative local time.
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+        local_now = (epoch + timedelta(seconds=now)).astimezone()
+        finish_at = (epoch + timedelta(seconds=now + left)).astimezone()
+        finish_label = (
+            finish_at.strftime("%H:%M")
+            if finish_at.date() == local_now.date()
+            else finish_at.strftime("%a %d %b %H:%M")
+        )
+        eta = f"{eta} · ETA {finish_label}"
     else:
         eta = "working out the time left"
     return TrainingProgressView("running", fraction, headline, f"{fraction:.0%} - {eta}", results)

@@ -22,6 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
+from app.paper.exit_policy import tighten_dynamic_stop
 from app.paper.models import (
     MNQ_TICK_SIZE,
     MNQ_TICK_VALUE,
@@ -464,23 +465,19 @@ class PaperExecutor:
         Uses the position's MFE (peak favourable excursion), so it reacts to the
         best price seen, not a transient wick. Never loosens the stop.
         """
-        cfg = self._config
-        favorable_ticks = position.mfe_points / MNQ_TICK_SIZE
         is_long = position.direction is Direction.LONG
-        sign = Decimal("1") if is_long else Decimal("-1")
-        new_stop = position.stop
-
-        if (cfg.break_even_trigger_ticks > 0
-                and favorable_ticks >= cfg.break_even_trigger_ticks):
-            break_even = position.entry_price + sign * cfg.break_even_lock_ticks * MNQ_TICK_SIZE
-            new_stop = _tighter_stop(new_stop, break_even, is_long)
-
-        if (cfg.trail_activation_ticks > 0
-                and favorable_ticks >= cfg.trail_activation_ticks):
-            best_price = position.entry_price + sign * position.mfe_points
-            trailed = best_price - sign * cfg.trail_distance_ticks * MNQ_TICK_SIZE
-            new_stop = _tighter_stop(new_stop, trailed, is_long)
-
+        cfg = self._config
+        new_stop = tighten_dynamic_stop(
+            is_long=is_long,
+            entry=position.entry_price,
+            current_stop=position.stop,
+            maximum_favorable_points=position.mfe_points,
+            tick_size=MNQ_TICK_SIZE,
+            break_even_trigger_ticks=cfg.break_even_trigger_ticks,
+            break_even_lock_ticks=cfg.break_even_lock_ticks,
+            trail_activation_ticks=cfg.trail_activation_ticks,
+            trail_distance_ticks=cfg.trail_distance_ticks,
+        )
         if new_stop != position.stop:
             position.stop = new_stop
 
@@ -573,14 +570,8 @@ class PaperExecutor:
 
 
 def _tighter_stop(current: Decimal, candidate: Decimal, is_long: bool) -> Decimal:
-    """Return whichever stop is closer to price in the favourable direction.
-
-    For a long, higher is tighter; for a short, lower is tighter. This makes
-    stop advancement one-way: it can only ever reduce open risk, never widen it.
-    """
-    if is_long:
-        return max(current, candidate)
-    return min(current, candidate)
+    """Return the tighter stop without ever widening risk."""
+    return max(current, candidate) if is_long else min(current, candidate)
 
 
 def size_intent(

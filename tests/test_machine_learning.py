@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 from app.machine_learning.feature_contract import FEATURE_CONTRACT_VERSION
-from app.machine_learning.predict import predict_model_version, predict_success_probability
 from app.machine_learning.train import (
     FEATURE_COLUMNS,
     ModelTrainingConfig,
@@ -19,13 +18,6 @@ from app.machine_learning.train import (
     load_labeled_dataset,
     train_models,
 )
-from app.machine_learning.validation import (
-    calibration_check,
-    drift_check,
-    split_labeled_rows_by_trading_day,
-    walk_forward_evaluate,
-)
-from app.simulator.metrics import TradingDayBoundary
 from app.strategy.setups import SetupConditionResult, SetupEvaluationResult
 
 
@@ -56,37 +48,6 @@ def test_train_models_saves_versioned_artifacts_and_sidecars(tmp_path: Path) -> 
     assert logistic_metadata["training_period"]["end"].startswith("2026-07-04")
 
 
-def test_prediction_requires_accepted_task_six_result(tmp_path: Path) -> None:
-    """Prediction refuses to run unless the deterministic setup evaluation was accepted."""
-    dataset_path = _write_dataset(tmp_path / "labeled_setups.csv", _synthetic_rows(day_count=4))
-    train_models(
-        dataset_path,
-        tmp_path / "models",
-        version="1.0.0",
-        config=ModelTrainingConfig(xgboost_estimators=5),
-        feature_contract_sha256="test-contract-sha",
-    )
-    features = dict(_synthetic_rows(day_count=1)[0])
-    features.pop("label")
-    features.pop("timestamp_ns")
-
-    probability = predict_success_probability(
-        model_path=tmp_path / "models" / "logistic_regression_model_v1.0.0.joblib",
-        features=features,
-        setup_result=_accepted_setup_result(),
-    )
-
-    assert Decimal("0") <= probability <= Decimal("1")
-    with pytest.raises(ValueError, match="accepted deterministic setup"):
-        predict_model_version(
-            model_dir=tmp_path / "models",
-            model_type="logistic_regression",
-            version="1.0.0",
-            features=features,
-            setup_result=_rejected_setup_result(),
-        )
-
-
 def test_feature_matrix_encodes_direction_and_time_of_day(tmp_path: Path) -> None:
     """Feature building preserves the contract and encodes categorical/time fields."""
     dataset = load_labeled_dataset(_write_dataset(tmp_path / "labeled_setups.csv", _synthetic_rows(day_count=1)))
@@ -97,55 +58,6 @@ def test_feature_matrix_encodes_direction_and_time_of_day(tmp_path: Path) -> Non
     assert matrix[0][FEATURE_COLUMNS.index("direction")] == 1.0
     assert matrix[1][FEATURE_COLUMNS.index("direction")] == -1.0
     assert Decimal(str(matrix[0][FEATURE_COLUMNS.index("time_of_day")])) == Decimal("0.3958333333333333")
-
-
-def test_validation_split_is_day_based_and_rejects_midday_boundary() -> None:
-    """Labeled setup splits use whole trading days and refuse mid-day split timestamps."""
-    rows = tuple(_synthetic_rows(day_count=4))
-    train_end = _timestamp_ns(2026, 7, 3, 0, 0)
-    validation_end = _timestamp_ns(2026, 7, 4, 0, 0)
-
-    splits = split_labeled_rows_by_trading_day(
-        rows,
-        train_end_timestamp_ns=train_end,
-        validation_end_timestamp_ns=validation_end,
-        day_boundary=TradingDayBoundary(),
-    )
-
-    assert len(splits.train) == 8
-    assert len(splits.validation) == 4
-    assert len(splits.test) == 4
-    with pytest.raises(ValueError, match="trading-day boundary"):
-        split_labeled_rows_by_trading_day(
-            rows,
-            train_end_timestamp_ns=_timestamp_ns(2026, 7, 3, 12, 0),
-            validation_end_timestamp_ns=validation_end,
-        )
-
-
-def test_walk_forward_calibration_and_drift_checks() -> None:
-    """Validation utilities return deterministic walk-forward, calibration, and drift metrics."""
-    rows = tuple(_synthetic_rows(day_count=5))
-
-    folds = walk_forward_evaluate(rows, min_train_days=2)
-    calibration = calibration_check(
-        probabilities=(Decimal("0.10"), Decimal("0.20"), Decimal("0.80"), Decimal("0.90")),
-        labels=(0, 0, 1, 1),
-        bin_count=2,
-    )
-    drift = drift_check(
-        training_probabilities=(Decimal("0.20"), Decimal("0.30"), Decimal("0.40"), Decimal("0.50")),
-        live_probabilities=(Decimal("0.75"), Decimal("0.80"), Decimal("0.85"), Decimal("0.90")),
-        bin_count=4,
-        psi_threshold=Decimal("0.05"),
-    )
-
-    assert len(folds) == 3
-    assert all(Decimal("0") <= fold.accuracy <= Decimal("1") for fold in folds)
-    assert calibration.brier_score < Decimal("0.05")
-    assert calibration.expected_calibration_error >= Decimal("0")
-    assert drift.live_mean > drift.training_mean
-    assert drift.drift_detected is True
 
 
 def test_training_rejects_non_semver_versions(tmp_path: Path) -> None:

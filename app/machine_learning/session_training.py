@@ -22,7 +22,7 @@ any other session, and no profitability is asserted anywhere.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -31,6 +31,7 @@ from app.machine_learning.feature_contract import (
     FEATURE_COLUMNS,  # re-exported: consumers import it from this module
     FEATURE_CONTRACT_VERSION,
     CausalFeaturePipeline,
+    FeatureVector,
     feature_contract_sha256,
 )
 from app.machine_learning.triple_barrier import barrier_prices, resolve_barrier
@@ -105,24 +106,191 @@ def build_session_training_rows(
     only reports, and never changes a row.
     """
     cfg = config or SessionTrainingConfig()
-    cfg.validate()
-    features = CausalFeaturePipeline(
-        window_span_seconds=cfg.window_span_seconds,
-        sample_interval_ms=cfg.sample_interval_ms,
-        tick_size=cfg.tick_size,
-        level_tracker=level_tracker,
-    )
+    return _replay_label_runs(session_dir, (cfg,), level_tracker=level_tracker, progress=progress)[0]
 
+
+def build_session_training_rows_many(
+    session_dir: Path,
+    configs: Sequence[SessionTrainingConfig],
+    *,
+    progress: Callable[[int], None] | None = None,
+) -> list[tuple[list[dict[str, object]], SessionDatasetSummary]]:
+    """Rows and summary for several labeling configurations from ONE replay of the session.
+
+    Each configuration's rows are exactly what ``build_session_training_rows`` returns for it
+    alone. The replay itself (decoding, market state, the causal feature window) does not depend
+    on a configuration's stop/target size, so it is done once and shared; a day of Databento
+    history is tens of millions of events, and the research grid labels it at three sizes.
+    """
+    return _replay_label_runs(session_dir, tuple(configs), level_tracker=None, progress=progress)
+
+
+_NEVER_NS = 1 << 62
+
+
+class _LabelRun:
+    """One configuration's open samples, finished rows and summary during a shared replay."""
+
+    __slots__ = ("cfg", "features", "pendings", "rows", "summary", "last_sample_ns", "sample_ns",
+                 "horizon_ns", "checked_price", "earliest_deadline_ns")
+
+    def __init__(self, cfg: SessionTrainingConfig, features: CausalFeaturePipeline, session_id: str) -> None:
+        self.cfg = cfg
+        self.features = features
+        self.pendings: list[_Pending] = []
+        self.rows: list[dict[str, object]] = []
+        self.summary = SessionDatasetSummary(session_id=session_id)
+        self.last_sample_ns = 0
+        self.sample_ns = int(cfg.sample_interval_seconds * _NS_PER_SECOND)
+        self.horizon_ns = int(cfg.horizon_seconds * _NS_PER_SECOND)
+        # The price every open sample was last judged against, and the first moment one of them
+        # can time out. The same price again before that moment cannot resolve anything, so the
+        # open samples are not walked again for it (most events leave the price unchanged).
+        self.checked_price: Decimal | None = None
+        self.earliest_deadline_ns = _NEVER_NS
+
+    def resolve(self, price: Decimal, timestamp_ns: int) -> None:
+        """Label every open sample this price or this moment decides."""
+        if timestamp_ns < self.earliest_deadline_ns and (price is self.checked_price or price == self.checked_price):
+            return
+        survivors: list[_Pending] = []
+        rows, summary = self.rows, self.summary
+        for pending in self.pendings:
+            label = _resolve(pending, price, timestamp_ns)
+            if label is None:
+                survivors.append(pending)
+                continue
+            row = dict(pending.features)
+            row["label"] = label
+            row["label_resolved_timestamp_ns"] = timestamp_ns
+            rows.append(row)
+            summary.wins += label
+            summary.losses += 1 - label
+        self.pendings = survivors
+        self.checked_price = price
+        self.earliest_deadline_ns = min((pending.deadline_ns for pending in survivors), default=_NEVER_NS)
+
+    def sample(
+        self,
+        reference: Decimal,
+        timestamp_ns: int,
+        vectors: dict[tuple[int, str], FeatureVector | ValueError],
+    ) -> None:
+        """Open one sample per direction from the current causal prefix."""
+        cfg = self.cfg
+        self.last_sample_ns = timestamp_ns
+        for direction in cfg.directions:
+            key = (id(self.features), direction)
+            observed = vectors.get(key)
+            if observed is None:        # the market features are the same for every size: build once
+                try:
+                    observed = self.features.feature_vector(
+                        direction=direction,
+                        stop_distance=cfg.stop_ticks,
+                        target_distance=cfg.target_ticks,
+                    )
+                except ValueError as error:
+                    observed = error
+                vectors[key] = observed
+            if isinstance(observed, ValueError):
+                # Unknown spread/depth/causal levels are not numeric zero.
+                # The row is incomplete and must never enter a dataset.
+                self.summary.dropped_invalid_features += 1
+                continue
+            row: dict[str, object] = {**observed.with_distances(
+                stop_distance=cfg.stop_ticks, target_distance=cfg.target_ticks).as_record()}
+            row["timestamp_ns"] = timestamp_ns
+            target, stop = _barriers(reference, direction, cfg)
+            deadline_ns = timestamp_ns + self.horizon_ns
+            self.pendings.append(_Pending(row, direction, reference, target, stop, deadline_ns))
+            self.checked_price = None   # a new sample has not been judged against any price yet
+            if deadline_ns < self.earliest_deadline_ns:
+                self.earliest_deadline_ns = deadline_ns
+
+    def finish(self) -> tuple[list[dict[str, object]], SessionDatasetSummary]:
+        rows, summary = self.rows, self.summary
+        summary.dropped_incomplete = len(self.pendings)  # horizon never completed - dropped, never guessed
+        summary.rows = len(rows)
+        labels = {int(row["label"]) for row in rows}  # type: ignore[call-overload]
+        summary.trainable = len(rows) >= 2 and labels == {0, 1}
+        if not rows:
+            summary.note = "no completed labels in this session"
+        elif labels != {0, 1}:
+            summary.note = f"only one label class present ({labels}); need both 0 and 1"
+        else:
+            summary.note = "trainable"
+        return rows, summary
+
+
+class LabelReplay:
+    """Labeling runs fed one event at a time by whoever is replaying the session.
+
+    ``observe`` takes each event with the market state right after it. The episode replay can
+    therefore carry the labeling along (see ``app.research.session_pass``) instead of the session
+    being decoded and its book rebuilt a second time; the rows are the same either way.
+    """
+
+    def __init__(
+        self,
+        session_id: str,
+        configs: Sequence[SessionTrainingConfig],
+        *,
+        level_tracker: object | None = None,
+    ) -> None:
+        for cfg in configs:
+            cfg.validate()
+        # Configurations that size the causal window alike share one feature pipeline.
+        pipelines: dict[tuple[float, float, Decimal], CausalFeaturePipeline] = {}
+        self._runs: list[_LabelRun] = []
+        for cfg in configs:
+            sizing = (cfg.window_span_seconds, cfg.sample_interval_ms, cfg.tick_size)
+            features = pipelines.get(sizing)
+            if features is None:
+                features = pipelines[sizing] = CausalFeaturePipeline(
+                    window_span_seconds=cfg.window_span_seconds,
+                    sample_interval_ms=cfg.sample_interval_ms,
+                    tick_size=cfg.tick_size,
+                    level_tracker=level_tracker,
+                )
+            self._runs.append(_LabelRun(cfg, features, session_id))
+        self._pipelines = tuple(pipelines.values())
+        self._event_index = 0
+
+    def observe(self, event: object, state: MarketState) -> None:
+        """Take one replayed event and the market state it produced."""
+        self._event_index += 1
+        for features in self._pipelines:
+            features.observe(state, event_index=self._event_index)
+        ref = _reference_price(state)
+
+        price = _trade_price(event) if event.kind == "trade" else None      # type: ignore[attr-defined]
+        resolve_price = price if price is not None else ref
+        timestamp_ns = event.timestamp_ns                                   # type: ignore[attr-defined]
+        vectors: dict[tuple[int, str], FeatureVector | ValueError] | None = None
+        for run in self._runs:
+            if resolve_price is not None and run.pendings:
+                run.resolve(resolve_price, timestamp_ns)
+            if (timestamp_ns - run.last_sample_ns >= run.sample_ns and ref is not None
+                    and run.features.span_seconds >= run.cfg.warmup_seconds):
+                if vectors is None:
+                    vectors = {}
+                run.sample(ref, timestamp_ns, vectors)
+
+    def finish(self) -> list[tuple[list[dict[str, object]], SessionDatasetSummary]]:
+        """Rows and summary of every configuration, in the order they were given."""
+        return [run.finish() for run in self._runs]
+
+
+def _replay_label_runs(
+    session_dir: Path,
+    configs: tuple[SessionTrainingConfig, ...],
+    *,
+    level_tracker: object | None,
+    progress: Callable[[int], None] | None,
+) -> list[tuple[list[dict[str, object]], SessionDatasetSummary]]:
+    labeling = LabelReplay(session_dir.name, configs, level_tracker=level_tracker)
     state = MarketState()
-    pendings: list[_Pending] = []
-    rows: list[dict[str, object]] = []
-    summary = SessionDatasetSummary(session_id=session_dir.name)
-    last_sample_ns = 0
-    sample_ns = int(cfg.sample_interval_seconds * _NS_PER_SECOND)
-    horizon_ns = int(cfg.horizon_seconds * _NS_PER_SECOND)
-    event_index = 0
     replayed = 0
-
     for event in stream_session_events(session_dir):
         replayed += 1
         if progress is not None and replayed % _PROGRESS_EVERY == 0:
@@ -131,60 +299,11 @@ def build_session_training_rows(
             state = state.update(event.payload)
         except Exception:  # noqa: BLE001 - a malformed event must not kill the build
             continue
-        event_index += 1
-        features.observe(state, event_index=event_index)
-        ref = _reference_price(state)
-
-        price = _trade_price(event)
-        resolve_price = price if price is not None else ref
-        if resolve_price is not None:
-            survivors: list[_Pending] = []
-            for pending in pendings:
-                label = _resolve(pending, resolve_price, event.timestamp_ns)
-                if label is None:
-                    survivors.append(pending)
-                    continue
-                row = dict(pending.features)
-                row["label"] = label
-                row["label_resolved_timestamp_ns"] = event.timestamp_ns
-                rows.append(row)
-                summary.wins += label
-                summary.losses += 1 - label
-            pendings = survivors
-
-        if (features.span_seconds >= cfg.warmup_seconds and ref is not None
-                and event.timestamp_ns - last_sample_ns >= sample_ns):
-            last_sample_ns = event.timestamp_ns
-            for direction in cfg.directions:
-                try:
-                    row = features.feature_vector(
-                        direction=direction,
-                        stop_distance=cfg.stop_ticks,
-                        target_distance=cfg.target_ticks,
-                    ).as_record()
-                except ValueError:
-                    # Unknown spread/depth/causal levels are not numeric zero.
-                    # The row is incomplete and must never enter a dataset.
-                    summary.dropped_invalid_features += 1
-                    continue
-                row["timestamp_ns"] = event.timestamp_ns
-                target, stop = _barriers(ref, direction, cfg)
-                pendings.append(_Pending(row, direction, ref, target, stop,
-                                         event.timestamp_ns + horizon_ns))
+        labeling.observe(event, state)
 
     if progress is not None:
         progress(replayed)
-    summary.dropped_incomplete = len(pendings)  # horizon never completed - dropped, never guessed
-    summary.rows = len(rows)
-    labels = {int(row["label"]) for row in rows}
-    summary.trainable = len(rows) >= 2 and labels == {0, 1}
-    if not rows:
-        summary.note = "no completed labels in this session"
-    elif labels != {0, 1}:
-        summary.note = f"only one label class present ({labels}); need both 0 and 1"
-    else:
-        summary.note = "trainable"
-    return rows, summary
+    return labeling.finish()
 
 
 def train_session_model(

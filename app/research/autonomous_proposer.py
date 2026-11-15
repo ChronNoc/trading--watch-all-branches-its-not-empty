@@ -193,6 +193,21 @@ def advance_data_validation(
 DEFAULT_MODELS_ROOT = Path("data/models")
 
 
+def dataset_config_for(target_ticks: float, stop_ticks: float):
+    """The dataset (label) configuration a candidate of this stop/target size trains on.
+
+    One definition for the trainer below and for the import pipeline, which stores every
+    session's rows for the whole grid before training starts; they must describe the same rows.
+    """
+    from decimal import Decimal
+
+    from app.machine_learning.challenger_pipeline import DatasetBuildConfig
+    from app.machine_learning.session_training import SessionTrainingConfig
+
+    return DatasetBuildConfig(SessionTrainingConfig(
+        target_ticks=Decimal(str(float(target_ticks))), stop_ticks=Decimal(str(float(stop_ticks)))))
+
+
 def default_offline_trainer(
     raw_root: Path | str = DEFAULT_RAW_ROOT,
     models_root: Path | str = DEFAULT_MODELS_ROOT,
@@ -206,19 +221,12 @@ def default_offline_trainer(
     """
 
     def trainer(candidate: object) -> dict[str, float]:
-        from decimal import Decimal
-
-        from app.machine_learning.challenger_pipeline import (
-            DatasetBuildConfig,
-            build_validated_challenger,
-        )
-        from app.machine_learning.session_training import SessionTrainingConfig
+        from app.machine_learning.challenger_pipeline import build_validated_challenger
 
         definition = getattr(candidate, "definition", {}) or {}
         target = float(definition.get("target_ticks", 12))
         stop = float(definition.get("stop_ticks", 8))
-        config = DatasetBuildConfig(SessionTrainingConfig(
-            target_ticks=Decimal(str(target)), stop_ticks=Decimal(str(stop))))
+        config = dataset_config_for(target, stop)
         model_kind = str(definition.get("model", "logistic_regression"))
         if progress is not None:
             progress.begin_candidate(

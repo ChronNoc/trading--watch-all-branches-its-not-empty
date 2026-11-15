@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from app.database.recorder import MarketSessionRecorder
+from app.research.episode_builder import EpisodeConfig
 from tools.build_real_episodes import build_all
 
 
@@ -53,3 +54,30 @@ def test_build_all_processes_finalized_skips_active(tmp_path: Path) -> None:
     assert (processed / f"{results[0].session_id}.episodes.jsonl").exists()
     assert (labels / f"{results[0].session_id}.labels.jsonl").exists()
     assert not any("010000Z" in path.name for path in processed.iterdir())
+
+
+def test_build_all_can_filter_sessions_and_apply_an_explicit_replay_policy(tmp_path: Path) -> None:
+    """The CLI can rebuild selected imported days with PAPER-matching settings."""
+    raw = tmp_path / "raw"
+    _finalized_delayed_session(raw)
+    processed, labels = tmp_path / "processed", tmp_path / "labels"
+    results, _ = build_all(
+        raw,
+        processed,
+        labels,
+        config=EpisodeConfig(strategy_profile="relaxed", target_reward_risk=Decimal("2")),
+        session_ids=frozenset({"session_that_does_not_exist"}),
+    )
+    assert results == []
+    assert not processed.exists()
+
+    session_id = next(path.parent.name for path in raw.rglob("session_manifest.json"))
+    results, _ = build_all(
+        raw,
+        processed,
+        labels,
+        config=EpisodeConfig(strategy_profile="relaxed", target_reward_risk=Decimal("2")),
+        session_ids=frozenset({session_id}),
+    )
+    assert len(results) == 1
+    assert "profile=relaxed,rr=2" in results[0].replay_policy

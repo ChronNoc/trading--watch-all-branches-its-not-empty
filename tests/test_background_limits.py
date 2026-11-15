@@ -9,12 +9,17 @@ import textwrap
 
 import pytest
 
-from app.runtime.background_limits import BACKGROUND_MAX_WORKERS, background_worker_cap
+from app.runtime.background_limits import (
+    BACKGROUND_CPU_PERCENT,
+    BACKGROUND_MAX_WORKERS,
+    background_worker_cap,
+)
 
 
-@pytest.mark.parametrize(("cpus", "workers"), [(None, 1), (1, 1), (2, 1), (3, 2), (16, 2), (64, 2)])
-def test_background_workers_are_a_small_fixed_number_whatever_the_cpu(cpus, workers: int) -> None:
+@pytest.mark.parametrize(("cpus", "workers"), [(None, 1), (1, 1), (2, 1), (3, 2), (4, 2), (16, 10), (64, 10)])
+def test_background_workers_stay_below_the_cpu_ceiling(cpus, workers: int) -> None:
     assert background_worker_cap(cpus) == workers <= BACKGROUND_MAX_WORKERS
+    assert BACKGROUND_CPU_PERCENT == 70
 
 
 def test_a_limited_process_gets_one_thread_and_below_normal_priority() -> None:
@@ -55,3 +60,73 @@ def test_research_and_rebuild_workers_start_with_the_limits() -> None:
 
     assert "initializer=research_worker_initializer" in inspect.getsource(research_service.ResearchService.run_batch)
     assert "initializer=research_worker_initializer" in inspect.getsource(build_orchestrator.schedule_pending_builds)
+
+
+def _process_is_running(pid: int) -> bool:
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD()
+        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259   # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def test_a_worker_ends_when_the_process_that_started_it_is_killed(tmp_path) -> None:  # noqa: ANN001
+    """A killed runner must not leave idle workers behind (five were found on 2026-11-14)."""
+    import signal
+    import time
+
+    script = tmp_path / "runner.py"
+    script.write_text(textwrap.dedent("""
+        import os, time
+        from concurrent.futures import ProcessPoolExecutor
+        from app.runtime.background_limits import research_worker_initializer
+
+        if __name__ == "__main__":
+            with ProcessPoolExecutor(max_workers=1, initializer=research_worker_initializer) as pool:
+                print(os.getpid(), pool.submit(os.getpid).result(), flush=True)
+                time.sleep(300)
+    """), encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=os.getcwd())
+    runner = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True, env=env)
+    worker_pid = 0
+    try:
+        assert runner.stdout is not None
+        runner_pid, worker_pid = (int(part) for part in runner.stdout.readline().split())
+        assert _process_is_running(worker_pid)
+
+        os.kill(runner_pid, signal.SIGTERM)        # the interpreter itself (a venv launcher may sit above it)
+        deadline = time.time() + 30
+        while _process_is_running(worker_pid) and time.time() < deadline:
+            time.sleep(0.2)
+        assert not _process_is_running(worker_pid)
+    finally:
+        runner.kill()
+        if worker_pid and _process_is_running(worker_pid):
+            os.kill(worker_pid, signal.SIGTERM)
+
+
+def test_the_import_pipelines_workers_start_with_the_limits_and_end_with_their_parent() -> None:
+    import inspect
+
+    from app.research import import_pipeline
+    from app.runtime import background_limits
+
+    assert "initializer=research_worker_initializer" in inspect.getsource(import_pipeline._run_replay_step)
+    assert "exit_with_parent()" in inspect.getsource(background_limits.research_worker_initializer)

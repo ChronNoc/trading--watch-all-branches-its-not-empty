@@ -35,7 +35,7 @@ def _private_key_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def make(qtbot: object, tmp_path: Path, fake: FakeDatabento, *, with_key: bool = True,
          history_index: int = 1, whole_day: bool = True) -> DatabentoImportWindow:
-    window = DatabentoImportWindow(out_root=tmp_path / "raw")
+    window = DatabentoImportWindow(out_root=tmp_path / "raw", auto_pipeline=False)
     qtbot.addWidget(window)  # type: ignore[attr-defined]
     window.page.client_factory = lambda key: HistoricalClient(key, opener=fake)
     if with_key:
@@ -193,7 +193,7 @@ def test_the_new_card_writes_no_colours_of_its_own() -> None:
 
 
 def test_trading_hours_are_the_default_and_change_the_price_and_the_question(qtbot, tmp_path: Path) -> None:
-    fresh = DatabentoImportWindow(out_root=tmp_path / "other")
+    fresh = DatabentoImportWindow(out_root=tmp_path / "other", auto_pipeline=False)
     qtbot.addWidget(fresh)
     assert fresh.page.hours_combo.currentData() is True                   # the cheaper choice by default
     assert fresh.page.history_combo.currentData() == 5
