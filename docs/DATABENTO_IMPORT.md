@@ -86,8 +86,10 @@ Need a specific range instead? Use the command line (below).
 | Import | about 4 minutes per day |
 | Kept on disk | about 450 MB per day |
 
-Each day is imported as soon as its file is downloaded, and the file is deleted once the day is in,
-before the next one is fetched. A long range therefore needs free space for one day's download at a
+When you confirm, every day of the purchase is bought at once (a second apart), so Databento prepares
+them side by side; bought one at a time, each day waited for the one before it (a single trading day
+took more than 15 minutes to prepare on 2026-11-15). Each day is then imported as soon as its file is
+downloaded, and the file is deleted once the day is in, before the next one is fetched. A long range therefore needs free space for one day's download at a
 time (1.5–2.7 GB) plus about 450 MB per day kept, and a run that stops part-way has already imported
 every day it downloaded.
 

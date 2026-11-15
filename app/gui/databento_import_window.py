@@ -199,7 +199,7 @@ class _PriceWorker(QThread):
 
 
 class _DownloadWorker(QThread):
-    """Buys (within the confirmed price), downloads and imports each day in turn; never raises.
+    """Buys every day at once (within the confirmed price), then downloads and imports each in turn; never raises.
 
     Each day is imported as soon as its file is downloaded, and the file is deleted once the day is
     in, BEFORE the next one is fetched: a long range needs the disk space of one day (1.5-2.7 GB)

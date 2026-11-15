@@ -583,3 +583,68 @@ def test_each_day_is_handed_over_before_the_next_one_is_downloaded(tmp_path: Pat
     files = download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None,
                           on_file=on_file)
     assert len(files) == 3 and downloads_so_far == [1, 2, 3]
+
+
+# --- a purchase of several days is bought at once (2026-11-15: one day took 15+ minutes to prepare) --
+
+
+def test_every_day_is_bought_before_the_first_one_is_waited_for(tmp_path: Path, monkeypatch) -> None:
+    """Databento prepares the days side by side instead of one after another."""
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = FakeDatabento()
+    raw = tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 17), now=NOW, rth_only=True)
+    pauses: list[float] = []
+    events: list[str] = []
+    files = download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=pauses.append,
+                          progress=lambda event: events.append(event.message))
+    calls = fake.endpoints()
+    buys = [index for index, name in enumerate(calls) if name == "batch.submit_job"]
+    assert len(buys) == 3 and buys[-1] < calls.index("batch.get_job_details")
+    assert pauses.count(downloads.SUBMIT_PAUSE_SECONDS) == 2            # a second between purchases
+    assert [p.name for p in files] == [f"glbx-mdp3-2025071{d}.mbp-10.csv.zst" for d in (5, 6, 7)]
+    assert any("(day 2 of 3)" in message for message in events)
+    assert len(fake.bought()) == 3
+
+
+class _RefusesAPurchase(FakeDatabento):
+    """Databento refuses the purchase made after ``refuse_after`` successful ones."""
+
+    def __init__(self, refuse_after: int) -> None:
+        super().__init__()
+        self.refuse_after = refuse_after
+
+    def __call__(self, request: urllib.request.Request, timeout: float) -> FakeResponse:
+        buying = urllib.parse.urlsplit(request.full_url).path.endswith("batch.submit_job")
+        if buying and len(self.jobs) == self.refuse_after:
+            self.requests.append(request)
+            raise http_error(402, "no credit left")
+        return super().__call__(request, timeout)
+
+
+def test_a_refused_later_purchase_still_delivers_the_days_already_bought(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = _RefusesAPurchase(refuse_after=2)
+    raw = tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 17), now=NOW, rth_only=True)
+    handed: list[str] = []
+    with pytest.raises(DatabentoError, match="Only 2 of 3 purchases went through") as raised:
+        download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None,
+                      on_file=lambda path: handed.append(path.name))
+    assert "payment or credit" in str(raised.value)
+    assert handed == ["glbx-mdp3-20250715.mbp-10.csv.zst", "glbx-mdp3-20250716.mbp-10.csv.zst"]
+    assert fake.endpoints().count("batch.submit_job") == 3               # never tried twice
+    assert read_ledger(download_folder(raw)) == {"2025-07-15": "GLBX-0001", "2025-07-16": "GLBX-0002"}
+
+
+def test_a_refused_first_purchase_downloads_nothing(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = _RefusesAPurchase(refuse_after=0)
+    raw = tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 16), now=NOW, rth_only=True)
+    with pytest.raises(DatabentoError, match="payment or credit") as raised:
+        download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None)
+    assert "Only" not in str(raised.value)
+    assert fake.endpoints().count("batch.submit_job") == 1 and fake.bought() == []
+    assert "batch.get_job_details" not in fake.endpoints()
+    assert read_ledger(download_folder(raw)) == {}
