@@ -469,3 +469,39 @@ def test_the_pipeline_uses_half_the_workers_while_the_backend_records_live(tmp_p
     status.write_text("{ not json", encoding="utf-8")
     assert pipeline.live_recording_active(raw) is False
 
+
+
+def test_models_train_once_when_a_purchase_has_finished_landing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quiet: list[str],
+) -> None:
+    import os
+    import time as clock
+
+    from tests.test_challenger_pipeline import _config
+
+    raw = tmp_path / "data" / "raw"
+    session_id = _imported_session(raw, 15)
+    monkeypatch.setattr(pipeline, "training_grid_configs", lambda: (_config(),))
+    trained: list[int] = []
+    monkeypatch.setattr(pipeline, "_run_model_step", lambda root, progress, share, verdicts=None: trained.append(1) or {})
+    ledger = raw.parent / ".databento_downloads" / "jobs.json"
+    ledger.parent.mkdir(parents=True)
+
+    def bought(days: list[str], *, minutes_ago: float) -> None:
+        ledger.write_text(json.dumps({"version": 2, "days": {day: "GLBX-JOB" for day in days},
+                                      "hours": {day: "rth" for day in days}}), encoding="utf-8")
+        when = clock.time() - minutes_ago * 60
+        os.utime(ledger, (when, when))
+
+    bought(["2026-10-19"], minutes_ago=5)                 # bought, not imported yet
+    assert pipeline.purchased_days_still_arriving(raw) == 1
+    result = pipeline.run_import_pipeline(raw, [session_id], allow_training=True)
+    assert trained == [] and "waiting for 1 more purchased day(s)" in quiet[-1]
+    assert "Models not trained in this run" in Path(result["reports"][0]).read_text(encoding="utf-8")  # type: ignore[index]
+    assert pipeline.models_out_of_date(raw)
+    assert pipeline.ensure_import_pipeline(raw) is False   # no models-only request while days land
+
+    bought(["2026-10-19"], minutes_ago=7 * 60)            # a purchase that stopped hours ago
+    assert pipeline.purchased_days_still_arriving(raw) == 0
+    pipeline.run_import_pipeline(raw, [session_id], allow_training=True)
+    assert trained == [1] and not pipeline.models_out_of_date(raw)

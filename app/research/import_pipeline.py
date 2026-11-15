@@ -208,9 +208,44 @@ def ensure_import_pipeline(raw_root: Path) -> bool:
     if runner_is_alive(raw_root):
         return False
     enqueue_unprocessed_sessions(raw_root, launch=False)
-    if not _pending_request_files(raw_root) and models_out_of_date(raw_root):
+    if (not _pending_request_files(raw_root) and models_out_of_date(raw_root)
+            and not purchased_days_still_arriving(raw_root)):
         enqueue_import_pipeline(raw_root, (), allow_training=True, launch=False)
     return resume_pending_import_pipeline(raw_root)
+
+
+# A purchase records each day in the download ledger when it is bought; the importer then downloads
+# and imports it before buying the next. Days bought but not imported, or a purchase this recent,
+# mean more days are on the way (unless the ledger has not moved for hours: a stopped purchase).
+_PURCHASE_STALE_SECONDS = 6 * 3600.0
+_PURCHASE_RECENT_SECONDS = 15 * 60.0
+
+
+def _day_imported(raw_root: Path, day: str) -> bool:
+    for manifest in (Path(raw_root) / day).glob("session_*__databento/session_manifest.json"):
+        try:
+            if json.loads(manifest.read_text(encoding="utf-8")).get("utc_end"):
+                return True
+        except (OSError, ValueError, AttributeError):
+            continue
+    return False
+
+
+def purchased_days_still_arriving(raw_root: Path) -> int:
+    """How many bought Databento days are still downloading or importing (0: none on the way)."""
+    from app.importers.databento_download import download_folder, read_ledger
+
+    folder = download_folder(Path(raw_root).resolve())
+    try:
+        age = time.time() - (folder / "jobs.json").stat().st_mtime
+    except OSError:
+        return 0
+    if age > _PURCHASE_STALE_SECONDS:
+        return 0
+    missing = sum(1 for day in read_ledger(folder) if not _day_imported(raw_root, day))
+    if missing:
+        return missing
+    return 1 if age < _PURCHASE_RECENT_SECONDS else 0      # the next day is probably being bought
 
 
 def _models_record_path(raw_root: Path) -> Path:
@@ -1011,12 +1046,17 @@ def run_import_pipeline(raw_root: Path, session_ids: Sequence[str], *, allow_tra
 
     autonomous: dict[str, int] = {}
     model_error = ""
+    models_deferred = ""
     verdicts: list[str] = []
     rows_failed = sorted(sid for sid, status in replay.rows.items() if status.outcome == "failed")
     if allow_training and rows_failed:
         # Training would replay those sessions again, one after another, inside this process.
         model_error = f"skipped: training rows are missing for {len(rows_failed)} session(s)"
         progress.note_result("models", model_error)
+    elif allow_training and (arriving := purchased_days_still_arriving(raw_root)):
+        # A purchase is still landing day by day: train once, when the last day is in.
+        models_deferred = f"waiting for {arriving} more purchased day(s) to finish downloading"
+        progress.note_result("models", models_deferred)
     elif allow_training:
         revision = _data_revision(raw_root)
         try:
@@ -1043,11 +1083,14 @@ def run_import_pipeline(raw_root: Path, session_ids: Sequence[str], *, allow_tra
         model_error=model_error,
         seconds=seconds,
         verdicts=verdicts,
+        models_deferred=models_deferred,
     )
     failures = sum(1 for entry in entries if replay.failed.get(entry.session_id)) + (1 if model_error else 0)
     took = f"{int(seconds // 3600)} h {int(seconds % 3600 // 60)} min" if seconds >= 3600 else \
         f"{max(1, int(seconds // 60))} min"
     what = f"Processed {len(entries)} session(s)" if entries else "Brought the models up to date"
+    if models_deferred:
+        what += f" (models {models_deferred})"
     summary = (
         f"{what} in {took}"
         + (f"; {failures} problem(s), see the report" if failures else "; self-check passed")
@@ -1132,6 +1175,7 @@ def _write_report(
     model_error: str,
     seconds: float,
     verdicts: Sequence[str] = (),
+    models_deferred: str = "",
 ) -> tuple[Path, Path]:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     folder = reports_root / "import_pipeline" / stamp
@@ -1164,6 +1208,7 @@ def _write_report(
         "self_check": {"sessions_checked": replay.checked, "problems": sum(len(v) for v in replay.failed.values())},
         "scoreboard": replay.scoreboard,
         "model_verdicts": list(verdicts),
+        "models_deferred": models_deferred,
         "live_trading_enabled": False,
     }
     json_path = folder / "import_pipeline.json"
@@ -1198,6 +1243,8 @@ def _write_report(
         )
     if model_error:
         lines += ["", f"Model training did not finish: {model_error}"]
+    if models_deferred:
+        lines += ["", f"Models not trained in this run: {models_deferred}; they train once the purchase is in."]
     problems = sum(len(found) for found in replay.failed.values()) + (1 if model_error else 0)
     lines += ["", "## Self-check", "",
               f"- {replay.checked} session(s) checked: " + ("everything expected is there."
