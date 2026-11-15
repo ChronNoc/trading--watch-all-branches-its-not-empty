@@ -648,3 +648,40 @@ def test_a_refused_first_purchase_downloads_nothing(tmp_path: Path, monkeypatch)
     assert fake.endpoints().count("batch.submit_job") == 1 and fake.bought() == []
     assert "batch.get_job_details" not in fake.endpoints()
     assert read_ledger(download_folder(raw)) == {}
+
+
+def test_a_restarted_run_buys_the_new_days_before_waiting_for_one_paid_earlier(tmp_path: Path, monkeypatch) -> None:
+    """A run stopped while Databento was still preparing a paid day: buying the rest does not wait for it."""
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = FakeDatabento()
+    raw = tmp_path / "raw"
+    downloads.write_ledger(download_folder(raw), {"2025-07-15": "GLBX-0001"}, {"2025-07-15": "rth"})
+    fake.jobs["GLBX-0001"] = {"form": {"start": "2025-07-15T13:30", "end": "2025-07-15T20:50"}, "polls": 0}
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 17), now=NOW, rth_only=True)
+    assert plan.paid_days == (("2025-07-15", "GLBX-0001"),) and len(plan.runs) == 2
+    already = len(fake.requests)
+    handed: list[str] = []
+    download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None,
+                  on_file=lambda path: handed.append(path.name))
+    calls = fake.endpoints()[already:]
+    buys = [index for index, name in enumerate(calls) if name == "batch.submit_job"]
+    assert len(buys) == 2 and buys[-1] < calls.index("batch.get_job_details")
+    assert handed == [f"glbx-mdp3-2025071{d}.mbp-10.csv.zst" for d in (5, 6, 7)]
+    assert read_ledger(download_folder(raw)) == {"2025-07-15": "GLBX-0001", "2025-07-16": "GLBX-0002",
+                                                 "2025-07-17": "GLBX-0003"}
+
+
+def test_a_refused_purchase_still_delivers_the_days_paid_earlier(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = _RefusesAPurchase(refuse_after=1)          # the earlier purchase counts as the one allowed
+    raw = tmp_path / "raw"
+    downloads.write_ledger(download_folder(raw), {"2025-07-15": "GLBX-0001"}, {"2025-07-15": "rth"})
+    fake.jobs["GLBX-0001"] = {"form": {"start": "2025-07-15T13:30", "end": "2025-07-15T20:50"}, "polls": 0}
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 16), now=NOW, rth_only=True)
+    handed: list[str] = []
+    with pytest.raises(DatabentoError, match="Only 0 of 1 purchases went through") as raised:
+        download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None,
+                      on_file=lambda path: handed.append(path.name))
+    assert "payment or credit" in str(raised.value)
+    assert handed == ["glbx-mdp3-20250715.mbp-10.csv.zst"]
+    assert read_ledger(download_folder(raw)) == {"2025-07-15": "GLBX-0001"}

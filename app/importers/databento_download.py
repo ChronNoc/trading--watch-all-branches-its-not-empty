@@ -251,8 +251,8 @@ def download_plan(
 ) -> list[Path]:
     """Buy the new days of ``plan``, download every needed day; returns the files to import.
 
-    Every new day is bought first, before anything is downloaded, so Databento prepares them side by
-    side; each is then waited for and downloaded in the plan's order.
+    Every new day is bought first, before anything is waited for or downloaded, so Databento
+    prepares them side by side; then the days paid for earlier and the new ones are downloaded.
 
     ``on_file(path)``, when given, is called as soon as each day's file is downloaded and checked,
     BEFORE the next one is fetched: the caller imports (and deletes) it there, so a long range needs
@@ -278,20 +278,9 @@ def download_plan(
             f"The price changed to ${fresh:.2f}, above the ${ceiling:.2f} you confirmed. "
             "Nothing was bought; check the price again.")
     files: list[Path] = []
-    # 1. days paid for earlier: download only
-    by_job: dict[str, list[str]] = {}
-    for day, job in plan.paid_days:
-        by_job.setdefault(job, []).append(day)
-    for job, days in by_job.items():
-        _wait_for(client, job, f"the earlier purchase {job}", progress=progress, cancel=cancel, sleep=sleep,
-                  poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds)
-        stamps = {day.replace("-", "") for day in days}
-        listing = _patiently(lambda j=job: client.list_files(j), "the file list", job_id=job, **patient)
-        wanted = [item for item in data_files(listing) if any(s in item.filename for s in stamps)]
-        files += _fetch(client, wanted, folder / job, **fetch)
-    # 2. new days: buy them ALL first (each purchase recorded at once), so Databento prepares them
-    #    side by side; then wait for, download and hand over each in turn. Bought one at a time,
-    #    15 trading days took 15 preparations end to end (2026-11-15: 15+ minutes for one day).
+    # 1. new days: buy them ALL first (each purchase recorded at once), before anything is waited for
+    #    or downloaded, so Databento prepares them side by side. Bought one at a time, 15 trading days
+    #    took 15 preparations end to end (2026-11-15: 15-19 minutes for each day).
     ledger = read_ledger(folder)
     hours = read_ledger_hours(folder)
     bought: list[tuple[str, str]] = []                  # (label, job id), in the plan's order
@@ -308,9 +297,9 @@ def download_plan(
             except DatabentoUnreachable:
                 job = _lost_purchase(client, request, label, asked, sleep=sleep, progress=progress)
         except DatabentoError as error:
-            if not bought:
+            if not bought and not plan.paid_days:
                 raise
-            stopped_buying = error                         # keep what was bought: fetch it, then say why
+            stopped_buying = error                         # keep what is paid for: fetch it, then say why
             break
         for offset in range((end - start).days):
             day = (start + timedelta(days=offset)).isoformat()
@@ -320,6 +309,18 @@ def download_plan(
         bought.append((label, job))
         if index < len(plan.runs):
             sleep(SUBMIT_PAUSE_SECONDS)                    # gentle on Databento's purchase endpoint
+    # 2. days paid for earlier: download only (their jobs are the oldest, so usually ready first)
+    by_job: dict[str, list[str]] = {}
+    for day, job in plan.paid_days:
+        by_job.setdefault(job, []).append(day)
+    for job, days in by_job.items():
+        _wait_for(client, job, f"the earlier purchase {job}", progress=progress, cancel=cancel, sleep=sleep,
+                  poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds)
+        stamps = {day.replace("-", "") for day in days}
+        listing = _patiently(lambda j=job: client.list_files(j), "the file list", job_id=job, **patient)
+        wanted = [item for item in data_files(listing) if any(s in item.filename for s in stamps)]
+        files += _fetch(client, wanted, folder / job, **fetch)
+    # 3. the days just bought: wait for, download and hand over each in turn
     for number, (label, job) in enumerate(bought, 1):
         where = f" (day {number} of {len(bought)})" if len(bought) > 1 else ""
         _wait_for(client, job, label + where, progress=progress, cancel=cancel, sleep=sleep,
@@ -328,8 +329,8 @@ def download_plan(
         files += _fetch(client, data_files(listing), folder / job, **fetch)
     if stopped_buying is not None:
         raise DatabentoError(
-            f"Only {len(bought)} of {len(plan.runs)} purchases went through; those were downloaded. "
-            f"{stopped_buying}")
+            f"Only {len(bought)} of {len(plan.runs)} purchases went through; every day already paid for was "
+            f"downloaded. {stopped_buying}")
     _emit(progress, "done", f"Downloaded {len(files)} file(s); importing them now.", 1, 1)
     return files
 
