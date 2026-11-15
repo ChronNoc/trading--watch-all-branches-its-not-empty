@@ -24,6 +24,11 @@
     The window only writes new recorded sessions under data\raw; it never
     trades (no live trading, no broker execution).
 
+.PARAMETER AtLogin
+    Also start the app when you log in to Windows (a shortcut in your own Startup folder; no
+    administrator rights). Then recording, the import processing and model training carry on by
+    themselves after the PC restarts. -Uninstall -AtLogin removes it again.
+
 .PARAMETER Uninstall
     Remove the desktop (and Start Menu) shortcut(s) instead of creating them.
 
@@ -34,12 +39,15 @@
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File tools\install_desktop_shortcut.ps1 -Importer
 .EXAMPLE
+    powershell -ExecutionPolicy Bypass -File tools\install_desktop_shortcut.ps1 -AtLogin
+.EXAMPLE
     powershell -ExecutionPolicy Bypass -File tools\install_desktop_shortcut.ps1 -Uninstall
 #>
 [CmdletBinding()]
 param(
     [switch]$StartMenu,
     [switch]$Importer,
+    [switch]$AtLogin,
     [switch]$Uninstall
 )
 
@@ -65,6 +73,11 @@ $ShortcutName = "$AppName.lnk"
 
 $DesktopDir      = [Environment]::GetFolderPath('Desktop')
 $StartMenuFolder = Join-Path ([Environment]::GetFolderPath('Programs')) 'MNQ Intelligence'
+$StartupDir      = [Environment]::GetFolderPath('Startup')
+if ($AtLogin -and $Importer) {
+    Write-Error "-AtLogin is for the main app, not the importer."
+    exit 2
+}
 
 function Remove-AppShortcut {
     param([string]$Directory)
@@ -115,6 +128,11 @@ Write-Host "  repository: $RepoRoot"
 if ($Uninstall) {
     Write-Host "Removing shortcuts..."
     $removed = $false
+    if ($AtLogin) {
+        # Only the start-at-login shortcut; the desktop shortcut stays.
+        if (Remove-AppShortcut -Directory $StartupDir) { Write-Host "It no longer starts at login." }
+        exit 0
+    }
     if (Remove-AppShortcut -Directory $DesktopDir) { $removed = $true }
     if (Test-Path -LiteralPath $StartMenuFolder) {
         if (Remove-AppShortcut -Directory $StartMenuFolder) { $removed = $true }
@@ -142,6 +160,10 @@ Write-Host "Creating shortcuts..."
 try {
     New-AppShortcut -Directory $DesktopDir | Out-Null
     if ($StartMenu) { New-AppShortcut -Directory $StartMenuFolder | Out-Null }
+    if ($AtLogin) {
+        New-AppShortcut -Directory $StartupDir | Out-Null
+        Write-Host "It now also starts when you log in to Windows."
+    }
     if ($Importer) {
         Write-Host "Success. Double-click 'Databento Import' on your Desktop, or drop Databento files onto it."
     } else {

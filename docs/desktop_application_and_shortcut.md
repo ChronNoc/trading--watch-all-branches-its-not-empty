@@ -56,6 +56,10 @@ powershell -ExecutionPolicy Bypass -File tools\install_desktop_shortcut.ps1
 # Also add a Start Menu entry:
 powershell -ExecutionPolicy Bypass -File tools\install_desktop_shortcut.ps1 -StartMenu
 
+# Also start the app when you log in to Windows, so recording, the import processing and
+# model training carry on by themselves after a restart (-Uninstall -AtLogin undoes it):
+powershell -ExecutionPolicy Bypass -File tools\install_desktop_shortcut.ps1 -AtLogin
+
 # Remove the shortcut(s):
 powershell -ExecutionPolicy Bypass -File tools\install_desktop_shortcut.ps1 -Uninstall
 ```

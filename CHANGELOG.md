@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The recording backend's research loop no longer re-reads every saved result and rewrites every
   ledger on each idle minute; it does so only when a result or an episode file changed.
 - The importer's start-up check (`--smoke`) never starts any processing of the recordings folder.
+- `tools/install_desktop_shortcut.ps1 -AtLogin` starts the app when you log in to Windows, so the
+  pipeline also resumes by itself after the PC restarts (off unless you run it).
 - Overview reference screenshots refreshed for the import-results panel added to that page.
 
 ### Removed
