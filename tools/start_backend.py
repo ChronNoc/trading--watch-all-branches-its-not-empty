@@ -69,6 +69,16 @@ def _keep_import_pipeline_going(raw_root: Path, log, *, first_check_after: float
                 log.info("import pipeline: runner started for imported sessions that need processing")
         except Exception as error:  # noqa: BLE001 - optional work never crashes the backend
             log.warning("import pipeline check skipped: %s", error)
+        try:
+            # The pre-registered slow rules: the strict test when bought bars change, and the
+            # forward paper record after every settled trading day. Never while the import
+            # pipeline's runner is busy (no stacked heavy jobs).
+            from app.research.slow_rules.service import ensure as ensure_slow_rules
+
+            if ensure_slow_rules(raw_root):
+                log.info("slow rules: worker started (strict test or forward record due)")
+        except Exception as error:  # noqa: BLE001 - optional work never crashes the backend
+            log.warning("slow rules check skipped: %s", error)
         time.sleep(IMPORT_PIPELINE_CHECK_SECONDS)
 
 
@@ -204,6 +214,9 @@ def run_backend(
         governor_policy=read_governor_policy(Path("config/risk_governor.yaml")),
         # The governor's book survives restarts (data/paper/governor_state.json).
         governor_state_path=default_state_path(config.paper_ledger_path),
+        # Bookmap's free delayed feed stamps events when they arrive: time-of-day rules
+        # (the 09:30 open, levels, the governor's window) must run on the market's clock.
+        feed_delay_seconds=max(0, int(config.delayed_data_minutes)) * 60,
     )
     paper_ledger = PaperLedger(config.paper_ledger_path)
     paper_engine.on_trade_closed(paper_ledger.append)

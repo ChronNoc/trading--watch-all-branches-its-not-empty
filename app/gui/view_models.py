@@ -488,6 +488,27 @@ class VolatilityBucket:
     net_pnl: str = ""
 
 
+
+@dataclass(frozen=True, slots=True)
+class SlowRuleRow:
+    """One pre-registered slow rule: its strict-test verdict and its forward paper record."""
+
+    rule: str
+    verdict: str
+    forward_days: int
+    traded: int
+    forward_net: str          # US dollars per MNQ as a decimal string; "" when it never traded
+    paper: str
+
+
+@dataclass(frozen=True, slots=True)
+class SlowRulesView:
+    """The slow rules for the Paper page, read by the GUI process from small files."""
+
+    headline: str
+    rows: tuple[SlowRuleRow, ...] = ()
+
+
 @dataclass(frozen=True, slots=True)
 class AppSnapshot:
     """The single immutable object the GUI renders. Built off-thread."""
@@ -515,6 +536,9 @@ class AppSnapshot:
     # Not part of the backend's status file (the codec skips it), so a backend of any version
     # stays readable.
     training: TrainingProgressView | None = field(default=None, metadata={"snapshot_codec": "skip"})
+    # The slow rules' verdict and forward record, also read by the GUI process itself (data/research,
+    # data/paper); never part of the backend's status file.
+    slow_rules: SlowRulesView | None = field(default=None, metadata={"snapshot_codec": "skip"})
 
     @property
     def plain_state(self) -> str:

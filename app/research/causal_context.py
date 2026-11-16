@@ -35,8 +35,16 @@ class CausalLevelTracker:
     The first-hour ("initial balance") high/low covers 09:30-10:30 New York and is
     reported only once that hour is over, so a level a strategy reads never moves
     afterwards.
+
+    ``feed_delay_ns`` is how far the event timestamps run behind the market. On
+    Bookmap's free delayed feed every event is stamped when it ARRIVES, 15 minutes
+    after it happened (the CME halt sits 900 s late in every live recording), so
+    the 09:30 open shows up at a stamped 09:45. Every time-of-day decision here
+    subtracts the delay first; timestamps returned to callers stay on the feed's
+    own clock, so they still compare directly with event timestamps.
     """
 
+    feed_delay_ns: int = 0
     _rth_levels: dict[date, tuple[Decimal, Decimal]] = field(default_factory=dict)
     _initial_balance: dict[date, tuple[Decimal, Decimal]] = field(default_factory=dict)
     _overnight_trading_day: date | None = None
@@ -62,7 +70,7 @@ class CausalLevelTracker:
             return
         self._last_price = price
         if second != self._clock_second or self._clock is None:
-            local = _datetime_from_ns(timestamp_ns).astimezone(NEW_YORK)
+            local = _datetime_from_ns(timestamp_ns - self.feed_delay_ns).astimezone(NEW_YORK)
             local_time = local.timetz().replace(tzinfo=None)
             self._clock = (
                 local.date(),
@@ -104,7 +112,7 @@ class CausalLevelTracker:
 
     def levels_at(self, timestamp_ns: int) -> StrategyLevels:
         """Return only higher-timeframe levels known by ``timestamp_ns``."""
-        local = _datetime_from_ns(timestamp_ns).astimezone(NEW_YORK)
+        local = _datetime_from_ns(timestamp_ns - self.feed_delay_ns).astimezone(NEW_YORK)
         trading_day = _trading_day(local)
         prior_dates = [session_date for session_date in self._rth_levels if session_date < trading_day]
         prior = self._rth_levels[max(prior_dates)] if prior_dates else (None, None)
@@ -130,11 +138,15 @@ class CausalLevelTracker:
         )
 
     def session_open_timestamp_ns(self, timestamp_ns: int) -> int:
-        """Return the New York RTH open for the event's trading day."""
-        local = _datetime_from_ns(timestamp_ns).astimezone(NEW_YORK)
+        """Return the New York RTH open for the event's trading day, on the feed's clock.
+
+        On a delayed feed the open is returned as the stamp it ARRIVES with (09:30 plus
+        the delay), so a caller comparing it with event timestamps compares like with like.
+        """
+        local = _datetime_from_ns(timestamp_ns - self.feed_delay_ns).astimezone(NEW_YORK)
         trading_day = _trading_day(local)
         opening = datetime.combine(trading_day, RTH_OPEN, tzinfo=NEW_YORK)
-        return _timestamp_ns(opening.astimezone(UTC))
+        return _timestamp_ns(opening.astimezone(UTC)) + self.feed_delay_ns
 
     def _prune_rth_levels(self, current_date: date) -> None:
         cutoff = current_date - timedelta(days=10)
@@ -247,9 +259,13 @@ def derive_strategy_context(
     return DerivedContext(context=context, defending_block=block, direction_of_liquidity=dol)
 
 
-def trading_day_for_timestamp(timestamp_ns: int) -> str:
-    """Return the CME-style trading day in New York time."""
-    local = _datetime_from_ns(timestamp_ns).astimezone(NEW_YORK)
+def trading_day_for_timestamp(timestamp_ns: int, feed_delay_ns: int = 0) -> str:
+    """Return the CME-style trading day in New York time.
+
+    ``feed_delay_ns``: how far the timestamp runs behind the market (see
+    :class:`CausalLevelTracker`); it is subtracted before the day is decided.
+    """
+    local = _datetime_from_ns(timestamp_ns - feed_delay_ns).astimezone(NEW_YORK)
     return _trading_day(local).isoformat()
 
 

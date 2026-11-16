@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The slow rules: one pre-registered test of published intraday-momentum effects, then a forward
+  paper record** (`docs/SLOW_RULES_PREREGISTRATION.md`, `docs/SLOW_RULES.md`, `app/research/slow_rules/`,
+  `tools/slow_rules.py`).
+  * After the order-flow strategy showed no edge, six rules were frozen before any deciding data
+    existed: R1 (rest-of-day momentum into the last half hour), R1b (the Gao signal), R1t (strong
+    signals only), R2 (5-minute opening-range breakout), M1 (fade a large opening move) and M2
+    (noise-area breakout). The text is pinned by hash.
+  * The strict test runs by itself on NQ and ES one-minute bars from 2010, at today's costs. A rule
+    passes only if all of these hold:
+    * t >= 2.5 after 2018, corrected for testing 6 rules;
+    * positive in 3 of 4 periods;
+    * ES agrees;
+    * it beats 95% of coin-flip runs.
+
+    The first run with enough history is the official verdict, written once.
+  * Every rule is also recorded forward, day by day from 2026-11-17, from the day's own recording.
+    Only a rule that passed is marked approved for paper.
+  * A planted edge passes the bar in the tests and a random walk passes nothing.
+- **One-minute bars in the Databento Import window** (`app/importers/databento_bars.py`): a Data choice
+  in the Download card prices and, after you confirm the exact amount, buys NQ.v.0 and ES.v.0
+  `ohlcv-1m` bars from 2010-06-06. Later purchases buy only the days since; a paid job is never
+  bought twice.
+- **A slow-rules card on the Paper Trading page**: the verdict in words and one row per rule (strict
+  test, forward days, days traded, forward net per MNQ, approved or watch only).
+
+### Fixed
+
+- **Time-of-day rules ran 15 minutes early on the live feed** (`app/research/causal_context.py`,
+  `app/risk/lucid_governor.py`, `app/paper/streaming_engine.py`). Bookmap's free feed stamps events
+  when they arrive, 15 minutes after they happen: the CME halt sits 900 s late in every live
+  recording. The live paper engine now takes off `feed_delay_seconds` before every time-of-day
+  decision:
+  * the 09:30 open;
+  * the first-hour, overnight and prior-day levels;
+  * the trading day;
+  * the governor's entry window and flat time.
+
+  Durations are unaffected.
+- **Sessions opened by rotation were labelled REAL_REALTIME although the feed was delayed**
+  (`app/runtime/session_rotation.py`). The new session now inherits the connection's `delayed_mode`.
+  The catalog relabels, at read time, the five sessions recorded before the fix (2026-08-06..08-12),
+  found because they continue a delayed session's stream numbering. Raw files are untouched.
+
 ### Changed
 
 - **A Databento purchase buys all its days at once** (`app/importers/databento_download.py`). After

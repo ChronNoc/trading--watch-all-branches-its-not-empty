@@ -172,6 +172,7 @@ class RotatingRecorder:
             except Exception:  # noqa: BLE001,S110
                 pass
         self._inner = self._make()
+        self._carry_feed_entitlement(old)
         self._bridge_drop_baseline = int(getattr(old, "dropped_message_count", 0) or 0)
         self._baseline_initialized = True
         self._session_started = self._clock()
@@ -180,6 +181,36 @@ class RotatingRecorder:
         self._last_damage_at = None
         self.first_drop_reason = ""
         self.rotations += 1
+
+    def _carry_feed_entitlement(self, old: object) -> None:
+        """Carry a delayed feed over to the session that rotation opens.
+
+        A rotated session is the SAME feed connection. The receiver sends
+        ``delayed_mode`` only when a connection starts, so without this the new
+        session saw nothing but heartbeats saying ``source_mode: live`` and was
+        labelled REAL_REALTIME, although its data were the same 15-minute-delayed
+        stream (five such sessions, 2026-08-06..08-12: the CME halt sits 900 s late
+        in every one). The carried event is written to the new session's own
+        connection log, so where the label came from stays on record.
+        """
+        if not bool(getattr(old, "is_delayed", False)):
+            return
+        event: dict[str, object] = {
+            "type": "delayed_mode",
+            "timestamp_ns": time.time_ns(),
+            "source_mode": "delayed",
+            "reason": (
+                f"carried over from rotated session {getattr(old, 'session_id', '')} "
+                "(same feed connection)"
+            ),
+        }
+        delay = getattr(old, "data_delay_minutes", None)
+        if delay is not None:
+            event["delay_minutes"] = int(delay)
+        try:
+            self._inner.record_control_event(event)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001,S110 - a label must never stop capture
+            pass
 
     # -- read model --------------------------------------------------------------
 

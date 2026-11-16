@@ -26,12 +26,15 @@ from app.runtime.process_files import (
 class FileSnapshotProvider:
     """Callable snapshot provider backed by ``runtime/status.json``."""
 
-    def __init__(self, runtime_dir: Path | str = Path("runtime")) -> None:
-        """Bind to the backend's runtime directory."""
+    def __init__(self, runtime_dir: Path | str = Path("runtime"), raw_root: Path | str = Path("data/raw")) -> None:
+        """Bind to the backend's runtime directory (and the recordings, for the slow-rules card)."""
+        from app.gui.slow_rules_view import SlowRulesReader
+
         self._status = StatusFile(runtime_dir)
         self._training_path = Path(runtime_dir) / "training_progress.json"
         self._last_training = None
         self._last_good: AppSnapshot | None = None
+        self._slow_rules = SlowRulesReader(raw_root)
 
     def __call__(self) -> AppSnapshot:
         """Return the freshest snapshot, or an honest backend-down view.
@@ -46,7 +49,7 @@ class FileSnapshotProvider:
         if training is None and self._training_path.exists():
             training = self._last_training   # caught mid-replace: keep the last good reading
         self._last_training = training
-        return replace(snapshot, training=training)
+        return replace(snapshot, training=training, slow_rules=self._slow_rules())
 
     def _backend_snapshot(self) -> AppSnapshot:
         document = self._status.read()

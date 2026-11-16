@@ -257,9 +257,14 @@ def test_provider_reports_a_stale_heartbeat_never_a_false_ok(tmp_path: Path) -> 
 def test_provider_reads_a_fresh_backend_snapshot_verbatim(tmp_path: Path) -> None:
     from app.gui.file_snapshot import FileSnapshotProvider
 
+    from dataclasses import replace
+
     StatusFile(tmp_path).write(encode_snapshot(_rich_snapshot()))
-    snapshot = FileSnapshotProvider(tmp_path)()
-    assert snapshot == _rich_snapshot()
+    snapshot = FileSnapshotProvider(tmp_path, raw_root=tmp_path / "raw")()
+    # The slow-rules card is read by the GUI process itself from its own files (like training
+    # progress), never from the backend's status file: everything else arrives verbatim.
+    assert snapshot.slow_rules is not None
+    assert replace(snapshot, slow_rules=None) == _rich_snapshot()
 
 
 # --- THE integration proof: real backend process, real events, GUI restarts ------

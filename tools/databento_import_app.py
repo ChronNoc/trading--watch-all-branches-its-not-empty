@@ -35,6 +35,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, default=Path("data/raw"), help="recordings folder (default data/raw)")
     parser.add_argument("--theme", choices=("dark", "light"), default="dark")
     parser.add_argument("--smoke", action="store_true", help="open without showing, then close (a start-up check)")
+    parser.add_argument("--bars", action="store_true",
+                        help="open with Data set to the one-minute NQ and ES bars (nothing is priced or bought)")
     return parser.parse_args(argv)
 
 
@@ -67,6 +69,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         # processing of the recordings folder (opening the real window does both).
         window = DatabentoImportWindow(out_root=out_root, initial_paths=paths, theme=args.theme,
                                        auto_pipeline=not args.smoke)
+        if args.bars:
+            window.page.data_combo.setCurrentIndex(window.page.data_combo.findData("bars"))
         if args.smoke:
             app.processEvents()
             window.close()

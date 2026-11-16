@@ -13,7 +13,8 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 
@@ -52,6 +53,10 @@ class SessionEntry:
     valid_for_live_decisions: bool
     reasons: tuple[str, ...]
     model_training_reasons: tuple[str, ...]
+    # How far this session's timestamps run behind the market (0 = exchange time).
+    feed_delay_minutes: int = 0
+    # Read-time corrections applied to the manifest's own labels (never exclusion reasons).
+    notes: tuple[str, ...] = ()
 
 
 def classify_manifest(manifest: dict[str, object], manifest_path: Path) -> SessionEntry:
@@ -191,6 +196,7 @@ def classify_manifest(manifest: dict[str, object], manifest_path: Path) -> Sessi
         valid_for_live_decisions=valid_live,
         reasons=tuple(reasons),
         model_training_reasons=tuple(dict.fromkeys(model_reasons)),
+        feed_delay_minutes=delay if is_delayed and delay is not None and delay > 0 else 0,
     )
 
 
@@ -312,6 +318,7 @@ def build_catalog(raw_root: Path) -> tuple[SessionEntry, ...]:
     if not raw_root.is_dir():
         return ()
     entries: list[SessionEntry] = []
+    streams: dict[Path, dict[str, object]] = {}
     for manifest_path in sorted(raw_root.glob("*/*/session_manifest.json")):
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -333,7 +340,77 @@ def build_catalog(raw_root: Path) -> tuple[SessionEntry, ...]:
             ))
             continue
         entries.append(classify_manifest(manifest, manifest_path))
-    return tuple(entries)
+        streams[manifest_path] = manifest
+    return _carry_delay_along_streams(tuple(entries), streams)
+
+
+# A bridge session whose stream numbering continues a delayed session's (within this many
+# events, starting within this many seconds of its end) is the same feed connection: a
+# session opened by rotation after data loss. Before the rotation fix such a session never
+# saw the connection's ``delayed_mode`` event and was labelled REAL_REALTIME, although the
+# CME halt sits 900 s late in it too (2026-08-06 x3, 08-07, 08-12).
+_STREAM_JOIN_MAX_EVENTS = 100_000
+_STREAM_JOIN_MAX_SECONDS = 120.0
+
+
+def _carry_delay_along_streams(
+    entries: tuple[SessionEntry, ...], manifests: dict[Path, dict[str, object]],
+) -> tuple[SessionEntry, ...]:
+    """Relabel, at read time, live-labelled sessions that continue a delayed stream."""
+    bridge = [
+        entry for entry in entries
+        if entry.manifest_path in manifests
+        and _vendor_import_block(manifests[entry.manifest_path]) is None
+        and entry.utc_start is not None
+    ]
+    bridge.sort(key=lambda entry: (str(entry.utc_start), str(entry.manifest_path)))
+    fixed: dict[Path, SessionEntry] = {}
+    previous: SessionEntry | None = None
+    for entry in bridge:
+        current = entry
+        if (
+            previous is not None
+            and previous.is_delayed
+            and current.provenance == PROVENANCE_REAL_REALTIME
+            and _continues_stream(manifests[previous.manifest_path], previous,
+                                  manifests[current.manifest_path], current)
+        ):
+            current = replace(
+                current,
+                provenance=PROVENANCE_REAL_DELAYED,
+                is_delayed=True,
+                valid_for_live_decisions=False,
+                feed_delay_minutes=previous.feed_delay_minutes,
+                notes=current.notes + (
+                    f"labelled REAL_REALTIME, but it continues the stream of delayed session "
+                    f"{previous.session_id}: treated as delayed by {previous.feed_delay_minutes} min",
+                ),
+            )
+            fixed[current.manifest_path] = current
+        previous = current
+    if not fixed:
+        return entries
+    return tuple(fixed.get(entry.manifest_path, entry) for entry in entries)
+
+
+def _continues_stream(
+    before: dict[str, object], first: SessionEntry, after: dict[str, object], second: SessionEntry,
+) -> bool:
+    last = _as_int(_bridge_value(before, "last_stream_sequence"))
+    start = _as_int(_bridge_value(after, "first_stream_sequence"))
+    if last is None or start is None or not 0 < start - last <= _STREAM_JOIN_MAX_EVENTS:
+        return False
+    try:
+        ended = datetime.fromisoformat(str(first.utc_end))
+        began = datetime.fromisoformat(str(second.utc_start))
+    except (TypeError, ValueError):
+        return False
+    return abs((began - ended).total_seconds()) <= _STREAM_JOIN_MAX_SECONDS
+
+
+def _bridge_value(manifest: dict[str, object], key: str) -> object:
+    bridge = manifest.get("bridge_provenance")
+    return bridge.get(key) if isinstance(bridge, dict) else None
 
 
 def eligibility_report(entries: Iterable[SessionEntry]) -> dict[str, object]:

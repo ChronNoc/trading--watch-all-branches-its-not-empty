@@ -358,10 +358,15 @@ class LucidGovernor:
     def __init__(
         self, profile: AccountProfile, policy: GovernorPolicy | None = None, *,
         min_profit_hold_enforced: bool = False,
+        clock_offset_ns: int = 0,
     ) -> None:
         self.profile = profile
         self.policy = policy or GovernorPolicy()
         self.min_profit_hold_enforced = min_profit_hold_enforced
+        # How far snapshot timestamps run behind the market (Bookmap's free delayed feed
+        # stamps events 15 minutes after they happened). The entry window and the flat
+        # time are market clock times, so the offset is taken off before they are checked.
+        self.clock_offset_ns = max(0, int(clock_offset_ns))
         limit = profile.consistency_max_day_share
         if limit is not None and self.policy.consistency_cushion >= limit:
             raise ValueError(
@@ -458,7 +463,7 @@ class LucidGovernor:
             add(CODE_PROFIT_CAP, day_pnl < budget.profit_cap,
                 f"today's profit {max(day_pnl, ZERO)} is under the ${budget.profit_cap} consistency cap",
                 f"today's profit reached the ${budget.profit_cap} cap that protects the consistency rule")
-        local = _new_york_time(snapshot.now_ns)
+        local = _new_york_time(snapshot.now_ns - self.clock_offset_ns)
         in_window = policy.entry_window_start <= local < policy.entry_window_end
         add(CODE_WINDOW, in_window,
             f"{local:%H:%M} is inside the entry window",
@@ -531,7 +536,7 @@ class LucidGovernor:
             return PositionVerdict(
                 PositionAction.FLATTEN_AND_LOCK_DAY, CODE_PROFIT_CAP,
                 f"today's profit reached the ${budget.profit_cap} cap that protects the consistency rule")
-        local = _new_york_time(snapshot.now_ns)
+        local = _new_york_time(snapshot.now_ns - self.clock_offset_ns)
         if local >= policy.flat_time:
             return PositionVerdict(
                 PositionAction.FLATTEN, "governor_flat_time",

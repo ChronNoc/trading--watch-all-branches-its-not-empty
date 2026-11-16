@@ -113,6 +113,27 @@ Imported order books have 10 levels; live Bookmap recordings have up to 20. Ever
 strategy and machine learning use reads only the top 10 levels of each side, live and imported alike
 (since 2026-11-09), so a day imported from Databento and a day recorded live are measured the same way.
 
+### One-minute bars for the slow-rule test
+
+The card's **Data** choice has a second option: **One-minute bars: NQ and ES since 2010**. They are
+the data of the pre-registered slow-rule test (`docs/SLOW_RULES_PREREGISTRATION.md`, run by
+`app/research/slow_rules/`). History and Hours do not apply and are greyed out.
+
+| Setting | Value |
+|---|---|
+| Dataset | `GLBX.MDP3` |
+| Schema | `ohlcv-1m`: one open/high/low/close/volume bar per minute that traded |
+| Symbols | `NQ.v.0` and `ES.v.0`: the most-traded contract each day (one purchase each) |
+| Range | 2010-06-06 (the dataset's first day) to yesterday; a later purchase buys only the days after the stored bars |
+| Format | CSV, zstd-compressed, one file per month |
+
+Check price shows both prices and the total; Buy asks you to confirm that exact amount, exactly as for
+order-book days. A paid job that was not downloaded is kept in
+`data/.databento_downloads/bars_ledger.json` and fetched by the next Check price and Buy without
+paying again. The bars are stored in `data/bars/ohlcv-1m/<symbol>.parquet`; the downloaded files are
+deleted once stored. The backend notices the new files within about 10 minutes and runs the test by
+itself (the window also starts it straight away). The verdict shows on the Paper Trading page.
+
 ## Command line
 
 ```

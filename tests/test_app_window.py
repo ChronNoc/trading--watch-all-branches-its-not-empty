@@ -411,8 +411,9 @@ def test_card_surfaces_follow_the_active_theme(window: AppWindow) -> None:
     # Reports: 2) + 1 for the Sessions & Replay catalog + 1 for the Autonomous
     # model-validation-evidence card + 1 for the Sessions & Replay volatility-regime
     # breakdown + 1 for the Research page's model-training progress card + 2 imported-data
-    # result cards on Live Order Flow and Paper Trading. All use the same Card widget.
-    assert len(cards) == 43
+    # result cards on Live Order Flow and Paper Trading + 1 for the Paper page's slow-rules
+    # card. All use the same Card widget.
+    assert len(cards) == 44
     assert all(card.styleSheet() == "" for card in cards)
     assert all(card.graphicsEffect() is not None for card in cards)
 
@@ -422,7 +423,7 @@ def test_card_surfaces_follow_the_active_theme(window: AppWindow) -> None:
         for label in card.findChildren(QLabel)
         if label.property("role") == "section_title"
     ]
-    assert len(headings) == 43
+    assert len(headings) == 44
     assert all(heading.styleSheet() == "" for heading in headings)
 
     window.apply_theme("light")

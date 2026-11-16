@@ -128,10 +128,15 @@ class RangeRequest:
     schema: str = SCHEMA
     stype_in: str = "continuous"
     window: tuple[time, time] | None = None
+    # How a batch job splits its files: one per "day" (the order book), "week", "month" (years
+    # of one-minute bars) or "none". Not part of the price.
+    split_duration: str = "day"
 
     def __post_init__(self) -> None:
         if self.end <= self.start:
             raise ValueError("the end day must be after the start day")
+        if self.split_duration not in ("day", "week", "month", "none"):
+            raise ValueError(f"unknown split duration {self.split_duration!r}")
         if self.window is not None:
             if self.end - self.start != timedelta(days=1):
                 raise ValueError("a time window applies to one day at a time")
@@ -215,7 +220,7 @@ class HistoricalClient:
             "pretty_ts": "False",
             "map_symbols": "True",
             "split_symbols": "False",
-            "split_duration": "day",
+            "split_duration": request.split_duration,
             "delivery": "download",
         })
         job = self._json("POST", "batch.submit_job", form=form)

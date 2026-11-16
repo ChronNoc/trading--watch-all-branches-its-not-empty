@@ -271,6 +271,7 @@ class DelayedPaperEngine:
         model_loader: object | None = None,
         governor_policy: object | None = None,
         governor_state_path: Path | str | None = None,
+        feed_delay_seconds: int = 0,
     ) -> None:
         """Create an engine that begins evaluating as soon as warm-up completes.
 
@@ -290,6 +291,12 @@ class DelayedPaperEngine:
         ``governor_policy`` switches the Lucid governor on. ``governor_state_path`` (optional)
         makes its book survive restarts: it is read at start-up and rewritten after every
         change (see ``app.risk.governor_state``); without it the book lives only in memory.
+
+        ``feed_delay_seconds`` is how far the feed's timestamps run behind the market
+        (Bookmap's free delayed feed: 900). Every time-of-day decision - the 09:30 open,
+        the first-hour and prior-day levels, the trading day, the governor's entry window
+        and flat time - is taken on the market's clock; durations (cooldowns, time stops,
+        holds) are unaffected by a constant offset.
         """
         from app.paper.execution import PaperExecutor
         from app.risk.account_profile import load_selected_profile
@@ -342,7 +349,8 @@ class DelayedPaperEngine:
             large_block_minimum=self._config.large_block_minimum,
             absorption_volume_minimum=self._config.absorption_volume_minimum,
         )
-        self._tracker = CausalLevelTracker()
+        self._feed_delay_ns = max(0, int(feed_delay_seconds)) * 1_000_000_000
+        self._tracker = CausalLevelTracker(feed_delay_ns=self._feed_delay_ns)
         from app.strategy.causal_window import CausalWindow
 
         # Time-spanned, sampled window (the fix for both the 0.12s-window
@@ -382,7 +390,8 @@ class DelayedPaperEngine:
             from app.risk.lucid_governor import GovernorBook, LucidGovernor
 
             self._governor = LucidGovernor(
-                self._profile, governor_policy, min_profit_hold_enforced=True)  # type: ignore[arg-type]
+                self._profile, governor_policy, min_profit_hold_enforced=True,  # type: ignore[arg-type]
+                clock_offset_ns=self._feed_delay_ns)
             self._book = GovernorBook(self._profile, governor_policy)  # type: ignore[arg-type]
             if self._governor_state_path is not None:
                 self._restore_governor_state()
@@ -864,7 +873,7 @@ class DelayedPaperEngine:
             self._note_risk_rejection(REASON_INVALID_GEOMETRY, str(error))
             return
 
-        trading_day = trading_day_for_timestamp(tick.ts_ns)
+        trading_day = trading_day_for_timestamp(tick.ts_ns, self._feed_delay_ns)
         blocked = self._executor.gate(intent, tick, trading_day=trading_day)
         decision = blocked or size_intent(
             intent,
@@ -961,7 +970,7 @@ class DelayedPaperEngine:
             return
         from app.risk.lucid_governor import AccountStatus, PositionAction
 
-        if book.roll_day(trading_day_for_timestamp(tick.ts_ns)):
+        if book.roll_day(trading_day_for_timestamp(tick.ts_ns, self._feed_delay_ns)):
             self._save_governor_state()
         position = self._executor.position
         if position is not None and position.opened_ts_ns != self._last_booked_entry_ns:

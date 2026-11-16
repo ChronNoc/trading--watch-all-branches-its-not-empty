@@ -57,6 +57,7 @@ from app.gui.widgets import (
 )
 from app.importers.databento import ImportOptions, ImportResult, ProgressEvent, import_many
 from app.importers.databento_api import DatabentoError, HistoricalClient
+from app.importers.databento_bars import BarsPlan, buy_bars, plan_bars
 from app.importers.databento_download import (
     DownloadEvent,
     DownloadPlan,
@@ -88,6 +89,8 @@ HISTORY_CHOICES = (("Last trading day", 1), ("Last 5 trading days (a week)", 5),
 DEFAULT_HISTORY_DAYS = 5
 HOURS_CHOICES = (("Trading hours only, 09:30–16:50 New York (cheaper)", True),
                  ("Whole day, 24 hours (costs much more)", False))
+DATA_CHOICES = (("MNQ order book: 10 levels and every trade", "book"),
+                ("One-minute bars: NQ and ES since 2010 (for the slow-rule test)", "bars"))
 ClientFactory = Callable[[str], HistoricalClient]
 ConfirmPurchase = Callable[[str, str], bool]
 
@@ -257,6 +260,64 @@ class _DownloadWorker(QThread):
         self.done.emit([] if error else files, error)
 
 
+class _BarsPriceWorker(QThread):
+    """Asks Databento for the price of the missing NQ and ES one-minute bars. Buys nothing."""
+
+    progress = Signal(object)    # DownloadEvent
+    done = Signal(object, str)   # BarsPlan or None, and an error message
+
+    def __init__(self, client_factory: ClientFactory, key: str, out_root: Path) -> None:
+        super().__init__()
+        self._client_factory, self._key, self._out_root = client_factory, key, out_root
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        """Stop before the next call to Databento (nothing is ever bought here)."""
+        self._stop.set()
+
+    def run(self) -> None:  # noqa: D401 - QThread entry point
+        try:
+            plan = plan_bars(self._client_factory(self._key), self._out_root,
+                             progress=self.progress.emit, cancel=self._stop.is_set)
+        except (DatabentoError, ValueError) as error:
+            self.done.emit(None, str(error))
+            return
+        except Exception as error:  # noqa: BLE001 - report, never crash the GUI
+            self.done.emit(None, f"The price check failed: {type(error).__name__}: {error}")
+            return
+        self.done.emit(plan, "")
+
+
+class _BarsDownloadWorker(QThread):
+    """Buys the planned bars (within the confirmed price), downloads and stores them; never raises."""
+
+    progress = Signal(object)    # DownloadEvent
+    done = Signal(object, str)   # one plain line per symbol stored, and an error message
+
+    def __init__(self, client_factory: ClientFactory, key: str, plan: BarsPlan, out_root: Path,
+                 confirmed: Decimal) -> None:
+        super().__init__()
+        self._client_factory, self._key, self._plan = client_factory, key, plan
+        self._out_root, self._confirmed = out_root, confirmed
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        """Stop at the next safe point (before buying more, or between file chunks)."""
+        self._stop.set()
+
+    def run(self) -> None:  # noqa: D401 - QThread entry point
+        try:
+            lines = buy_bars(self._client_factory(self._key), self._plan, self._out_root,
+                             confirmed_cost=self._confirmed, progress=self.progress.emit, cancel=self._stop.is_set)
+        except DatabentoError as failure:
+            self.done.emit([], str(failure))
+            return
+        except Exception as failure:  # noqa: BLE001 - report, never crash the GUI
+            self.done.emit([], f"The download stopped unexpectedly: {type(failure).__name__}: {failure}")
+            return
+        self.done.emit(lines, "")
+
+
 def _refresh_volatility(raw_root: Path) -> str:
     """Bring the volatility-regime history up to date so the new days can be labelled.
 
@@ -309,6 +370,17 @@ def _plan_text(plan: DownloadPlan) -> str:
     return f"{plan.first_day} to {plan.last_day}, {hours}: " + "; ".join(parts) + "."
 
 
+def _bars_plan_text(plan: BarsPlan) -> str:
+    """One line: which one-minute bars would be bought, for how much, and what is already there."""
+    if plan.nothing_to_do:
+        return f"The NQ and ES one-minute bars already reach {plan.last_day}. Nothing to buy."
+    parts = [f"{run.label}: ${run.cost:.2f}" if run.job is None else f"{run.label}: already paid (download only)"
+             for run in plan.runs]
+    if plan.up_to_date:
+        parts.append(f"{', '.join(plan.up_to_date)} already up to date")
+    return "; ".join(parts) + f". Total ${plan.total_cost:.2f}."
+
+
 def _result_text(result: ImportResult) -> str:
     text = _RESULT_TEXT.get(result.status, result.status.upper())
     if result.status == "imported" and (result.problems or not result.replay_ok):
@@ -337,6 +409,9 @@ class DatabentoImportScreen(DashboardScreen):
         self._price_worker: _PriceWorker | None = None
         self._download_worker: _DownloadWorker | None = None
         self._plan: DownloadPlan | None = None
+        self._bars_plan: BarsPlan | None = None
+        self._bars_price_worker: _BarsPriceWorker | None = None
+        self._bars_download_worker: _BarsDownloadWorker | None = None
         self._downloaded: list[Path] = []
         self._stopped_by_user = False
 
@@ -381,7 +456,9 @@ class DatabentoImportScreen(DashboardScreen):
             "Buys MNQ order-book history (10 levels and every trade) with your own Databento account, then "
             "imports it like a drop. You always see the price first and confirm it; days you already have are "
             "never bought again. History runs up to yesterday. Trading hours only is much cheaper and covers "
-            "everything the paper account trades; the overnight high and low are then unknown."
+            "everything the paper account trades; the overnight high and low are then unknown. The one-minute "
+            "bars are for the pre-registered slow-rule test: NQ and ES from 2010, bought once; a later purchase "
+            "only buys the days since, and the test then runs by itself."
         )
         download_note.setObjectName("import_download_note")
         download_note.setWordWrap(True)
@@ -404,6 +481,12 @@ class DatabentoImportScreen(DashboardScreen):
         key_buttons.addStretch(1)
         download.body.addLayout(key_buttons)
         form = QFormLayout()
+        self.data_combo = QComboBox()
+        self.data_combo.setObjectName("import_data")
+        for label, kind in DATA_CHOICES:
+            self.data_combo.addItem(label, kind)
+        self.data_combo.currentIndexChanged.connect(self._history_changed)
+        form.addRow("Data", self.data_combo)
         self.history_combo = QComboBox()
         self.history_combo.setObjectName("import_history")
         for label, days in HISTORY_CHOICES:
@@ -506,8 +589,14 @@ class DatabentoImportScreen(DashboardScreen):
     @property
     def running(self) -> bool:
         """True while an import, a price check or a download is in progress."""
-        return any(worker is not None and worker.isRunning()
-                   for worker in (self._worker, self._price_worker, self._download_worker))
+        return any(worker is not None and worker.isRunning() for worker in self._workers())
+
+    def _workers(self) -> tuple[QThread | None, ...]:
+        return (self._worker, self._price_worker, self._download_worker,
+                self._bars_price_worker, self._bars_download_worker)
+
+    def _wants_bars(self) -> bool:
+        return self.data_combo.currentData() == "bars"
 
     def show_drag(self, active: bool) -> None:
         """Tell the user the files will be taken if they let go (text only; no extra styling)."""
@@ -546,11 +635,19 @@ class DatabentoImportScreen(DashboardScreen):
 
         A download stops too: nothing more is bought, and what was bought is kept for the next run.
         """
-        if self._download_worker is not None and self._download_worker.isRunning():
-            self._download_worker.stop()
+        for downloading in (self._download_worker, self._bars_download_worker):
+            if downloading is not None and downloading.isRunning():
+                downloading.stop()
+                self.stop_button.setEnabled(False)
+                self.state_badge.set_status("STOPPING", "warn")
+                self.status_line.setText("Stopping the download… nothing more will be bought.")
+                return
+        if self._bars_price_worker is not None and self._bars_price_worker.isRunning():
+            self._stopped_by_user = True
+            self._bars_price_worker.stop()
             self.stop_button.setEnabled(False)
             self.state_badge.set_status("STOPPING", "warn")
-            self.status_line.setText("Stopping the download… nothing more will be bought.")
+            self.status_line.setText("Stopping the price check…")
             return
         if self._price_worker is not None and self._price_worker.isRunning():
             self._stopped_by_user = True
@@ -567,8 +664,7 @@ class DatabentoImportScreen(DashboardScreen):
 
     def wait_until_stopped(self, timeout_ms: int = 20_000) -> bool:
         """Block (used when the window closes) until every worker has ended; False on timeout."""
-        return all(worker is None or worker.wait(timeout_ms)
-                   for worker in (self._worker, self._price_worker, self._download_worker))
+        return all(worker is None or worker.wait(timeout_ms) for worker in self._workers())
 
     # -- download from Databento ------------------------------------------------------------------
 
@@ -577,7 +673,18 @@ class DatabentoImportScreen(DashboardScreen):
         if self.running or not self._api_key:
             return
         self._plan = None
+        self._bars_plan = None
         self._stopped_by_user = False
+        if self._wants_bars():
+            self._set_busy("Checking the price with Databento…")
+            self.state_badge.set_status("PRICING", "neutral")
+            self.status_line.setText("Asking Databento for the price…")
+            bars_worker = _BarsPriceWorker(self.client_factory, self._api_key, self._out_root)
+            bars_worker.progress.connect(self.apply_download_progress)
+            bars_worker.done.connect(self.apply_bars_price)
+            self._bars_price_worker = bars_worker
+            bars_worker.start()
+            return
         self._set_busy("Checking the price with Databento…")
         self.state_badge.set_status("PRICING", "neutral")
         self.status_line.setText("Asking Databento for the price…")
@@ -607,8 +714,85 @@ class DatabentoImportScreen(DashboardScreen):
         self.status_line.setText("Price checked. Nothing has been bought.")
         self.price_line.setText(_plan_text(plan))
 
+    def apply_bars_price(self, plan: BarsPlan | None, error: str) -> None:
+        """Show what the one-minute bars would cost, and what the buy button would buy."""
+        self._finish_worker("_bars_price_worker")
+        self._bars_plan = plan
+        self._set_idle()
+        if plan is None:
+            if self._stopped_by_user:
+                self.state_badge.set_status("STOPPED", "warn")
+                self.status_line.setText("Price check stopped. Nothing was bought.")
+                self.price_line.setText("Check the price to see what this would cost.")
+            else:
+                self.state_badge.set_status("NO PRICE", "fail")
+                self.status_line.setText("The price check did not finish.")
+                self.price_line.setText(f"No price: {error}")
+            return
+        self.state_badge.set_status("READY", "neutral")
+        self.status_line.setText("Price checked. Nothing has been bought.")
+        self.price_line.setText(_bars_plan_text(plan))
+
+    def buy_bars(self) -> None:
+        """Confirm the exact price with the user, then buy, download and store the bars."""
+        plan = self._bars_plan
+        if self.running or plan is None or plan.nothing_to_do or not self._api_key:
+            return
+        if plan.total_cost > 0:
+            question = (
+                f"Buy NQ and ES one-minute bars from Databento for ${plan.total_cost:.2f}?\n\n"
+                + "\n".join(f"  {run.label}" for run in plan.to_buy)
+                + "\n\nIt is charged to your Databento account (any free credit is used first). Bars you already "
+                "have are not bought again."
+            )
+        else:
+            question = "Download the bars you already paid for? Nothing new is bought."
+        if not self._confirm("Buy Databento bars", question):
+            self.status_line.setText("Not bought.")
+            return
+        self._set_busy("Buying and downloading from Databento…")
+        self.state_badge.set_status("BUYING", "neutral")
+        self.status_line.setText("Starting…")
+        self.rows_meter.set_fraction(0.0, "—")
+        worker = _BarsDownloadWorker(self.client_factory, self._api_key, plan, self._out_root, plan.total_cost)
+        worker.progress.connect(self.apply_download_progress)
+        worker.done.connect(self.apply_bars_done)
+        self._bars_download_worker = worker
+        worker.start()
+
+    def apply_bars_done(self, lines: list[str], error: str) -> None:
+        """Say what was stored, and start the slow-rule test in the background."""
+        self._finish_worker("_bars_download_worker")
+        self._bars_plan = None
+        self._set_idle()
+        if error:
+            self.state_badge.set_status("NOT DOWNLOADED", "fail")
+            self.status_line.setText(error)
+            self.price_line.setText("Check the price again before buying.")
+            self._sync_summary()
+            return
+        if not lines:
+            self.state_badge.set_status("NO DATA", "warn")
+            self.status_line.setText("Databento delivered no new bars for this range.")
+            self.price_line.setText("Check the price to see what this would cost.")
+            self._sync_summary()
+            return
+        self.state_badge.set_status("FINISHED", "ok")
+        self.rows_meter.set_fraction(1.0, "done")
+        self.status_line.setText("Bars stored. The pre-registered slow-rule test runs by itself in the background.")
+        self.price_line.setText(" ".join(lines))
+        self._note = " ".join(lines)          # the page's text summary keeps what was stored
+        self._sync_summary()
+        if self._auto_pipeline:
+            from app.research.slow_rules.service import ensure as ensure_slow_rules
+
+            ensure_slow_rules(self._out_root)
+
     def buy(self) -> None:
         """Confirm the exact price with the user, then buy, download and import."""
+        if self._wants_bars():
+            self.buy_bars()
+            return
         plan = self._plan
         if self.running or plan is None or plan.nothing_to_do or not self._api_key:
             return
@@ -694,6 +878,7 @@ class DatabentoImportScreen(DashboardScreen):
             return False
         self._api_key = load_api_key()
         self._plan = None
+        self._bars_plan = None
         self._show_key()
         if not self.running:
             self._set_idle()
@@ -704,6 +889,7 @@ class DatabentoImportScreen(DashboardScreen):
         forget_api_key()
         self._api_key = load_api_key()
         self._plan = None
+        self._bars_plan = None
         self._show_key()
         if not self.running:
             self._set_idle()
@@ -735,7 +921,7 @@ class DatabentoImportScreen(DashboardScreen):
                 "Forget key does not remove that)")
         else:
             self.key_status.setText(f"Databento key: {describe_api_key(self._api_key)}")
-        if not self._plan:
+        if not self._plan and not self._bars_plan:
             self.price_line.setText("Check the price to see what this would cost.")
 
     def _set_key_clicked(self) -> None:
@@ -755,9 +941,10 @@ class DatabentoImportScreen(DashboardScreen):
         self.buy()
 
     def _history_changed(self, _index: int) -> None:
-        if self._plan is not None:
+        if self._plan is not None or self._bars_plan is not None:
             self._plan = None
-            self.price_line.setText("The history or hours changed: check the price again.")
+            self._bars_plan = None
+            self.price_line.setText("The data, history or hours changed: check the price again.")
         self._set_idle()
 
     # -- applying immutable results (Qt thread, no I/O) ----------------------------------------
@@ -890,8 +1077,8 @@ class DatabentoImportScreen(DashboardScreen):
         self.files_button.setEnabled(False)
         self.folder_button.setEnabled(False)
         self.training_option.setEnabled(False)
-        for control in (self.set_key_button, self.forget_key_button, self.history_combo, self.hours_combo,
-                        self.price_button, self.buy_button):
+        for control in (self.set_key_button, self.forget_key_button, self.data_combo, self.history_combo,
+                        self.hours_combo, self.price_button, self.buy_button):
             control.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.drop_area.set_reason(doing, "You can drop more files when this finishes.")
@@ -902,11 +1089,12 @@ class DatabentoImportScreen(DashboardScreen):
         self.training_option.setEnabled(True)
         self.stop_button.setEnabled(False)
         has_key = bool(self._api_key)
-        plan = self._plan
+        plan: DownloadPlan | BarsPlan | None = self._bars_plan if self._wants_bars() else self._plan
         self.set_key_button.setEnabled(True)
         self.forget_key_button.setEnabled(has_key)
-        self.history_combo.setEnabled(True)
-        self.hours_combo.setEnabled(True)
+        self.data_combo.setEnabled(True)
+        self.history_combo.setEnabled(not self._wants_bars())   # the bars always run from 2010
+        self.hours_combo.setEnabled(not self._wants_bars())
         self.price_button.setEnabled(has_key)
         self.buy_button.setEnabled(has_key and plan is not None and not plan.nothing_to_do)
         if plan is not None and not plan.nothing_to_do:

@@ -616,6 +616,9 @@ def run_assistant(config: AssistantConfig) -> int:
         governor_policy=read_governor_policy(Path("config/risk_governor.yaml")),
         # The governor's book survives restarts (data/paper/governor_state.json).
         governor_state_path=default_state_path(config.paper_ledger_path),
+        # Bookmap's free delayed feed stamps events when they arrive: time-of-day rules
+        # (the 09:30 open, levels, the governor's window) must run on the market's clock.
+        feed_delay_seconds=max(0, int(config.delayed_data_minutes)) * 60,
     )
     # Every closed simulated trade is appended to the durable ledger. Opening an
     # existing ledger continues it - a prior run's trades are never overwritten.

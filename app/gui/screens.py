@@ -399,6 +399,13 @@ class PaperTradingScreen(DashboardScreen):
         self.import_results.setWordWrap(True)
         imported.body.addWidget(self.import_results)
         self.content_layout.addWidget(imported)
+        slow = Card("Slow rules · pre-registered, paper only", "paper_slow_rules_card")
+        self.slow_rules_text = _value("paper_slow_rules_text")
+        self.slow_rules_text.setWordWrap(True)
+        slow.body.addWidget(self.slow_rules_text)
+        self.slow_rules_table = EvidenceTable(("Rule", "Strict test", "Forward days", "Traded", "Net P&L (1 MNQ)", "Paper"), "paper_slow_rules_table")
+        slow.body.addWidget(self.slow_rules_table)
+        self.content_layout.addWidget(slow)
 
     def render(self, snapshot: AppSnapshot) -> None:
         paper = snapshot.paper
@@ -414,6 +421,9 @@ class PaperTradingScreen(DashboardScreen):
         self.evidence.set_rows(tuple((name, f"{passes:,}", f"{failures:,}", evidence) for name, passes, failures, evidence in paper.condition_stats))
         self.trade_table.set_rows(tuple((row.opened_at, row.direction + (" [FIXTURE]" if row.is_synthetic_fixture else ""), str(row.contracts), row.entry, row.exit, row.net_pnl, row.close_reason) for row in paper.recent_trades))
         self.import_results.setText(_imported_results_text(snapshot.training))
+        slow_rules = snapshot.slow_rules
+        self.slow_rules_text.setText(slow_rules.headline if slow_rules is not None else "No slow-rule record yet.")
+        self.slow_rules_table.set_rows(tuple((row.rule, row.verdict, f"{row.forward_days:,}", f"{row.traded:,}", _session_pnl(row.forward_net), row.paper) for row in (slow_rules.rows if slow_rules is not None else ())) or (("—", "no slow-rule record yet", "—", "—", "—", "—"),))
         lines = [f"Mode: {paper.mode}   Profile: {paper.profile_name}", f"Balance {_money(paper.balance)} (start {_money(paper.starting_balance)})   Target {_money(paper.profit_target)} — {paper.target_progress:.0%}", f"Drawdown room {_money(paper.drawdown_room)}   Net P&L {_money(paper.net_pnl)}", f"Trades {paper.trades}   Wins {paper.wins}   Losses {paper.losses}", "", "Position:", *[f"  {line}" for line in position_lines], "", f"Analysis window: {paper.window_span_seconds:.0f}s of market time"]
         if paper.causality_breaks: lines.append(f"CAUSALITY: {paper.causality_breaks} gap(s), {paper.analysis_events_skipped:,} event(s) skipped for analysis - entries blocked until re-warmed")
         if paper.condition_stats: lines += ["", "Condition evidence (worst failures first):", *[f"  {name}: {passes:,} pass / {failures:,} fail — {evidence}" for name, passes, failures, evidence in paper.condition_stats[:8]]]
@@ -421,6 +431,7 @@ class PaperTradingScreen(DashboardScreen):
         lines += ["", candidate_line, *[f"  • {name}: {count}" for name, count in paper.risk_rejections[:3]], "", "Closed trades (newest first):", *([f"  {row.label}" for row in paper.recent_trades[:10]] or ["  none"])]
         if paper.malformed_events: lines += ["", f"WARNING: {paper.malformed_events} market event(s) could not be parsed and were dropped. Downstream numbers are incomplete."]
         if paper.empty_reason: lines += ["", paper.empty_reason]
+        lines += ["", "Slow rules (pre-registered, paper only):", *([f"  {line}" for line in slow_rules.headline.splitlines()] + [f"  {row.rule}: strict test {row.verdict} · {row.forward_days} forward day(s), {row.traded} traded, {_session_pnl(row.forward_net)} · {row.paper}" for row in slow_rules.rows] if slow_rules is not None else ["  none"])]
         self.set_summary(lines)
 
 
