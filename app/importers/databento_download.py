@@ -60,6 +60,9 @@ SILENT_POLLS = 20
 # A purchase of several days buys them one after another this many seconds apart, all before the
 # first is downloaded, so Databento prepares them side by side.
 SUBMIT_PAUSE_SECONDS = 1.0
+# While several purchases are being prepared, each is asked about at most once per this many seconds
+# (a round of questions waits at least the poll interval, longer when many purchases are waiting).
+POLL_SECONDS_PER_PURCHASE = 2.0
 _T = TypeVar("_T")
 _PAID_NOTE = ("It is already paid for: later, press Check price and then the Buy or Download button; it "
               "continues from that purchase without paying again.")
@@ -252,7 +255,9 @@ def download_plan(
     """Buy the new days of ``plan``, download every needed day; returns the files to import.
 
     Every new day is bought first, before anything is waited for or downloaded, so Databento
-    prepares them side by side; then the days paid for earlier and the new ones are downloaded.
+    prepares them side by side; then each purchase (earlier or new) is downloaded as soon as it is
+    ready, whichever comes first. A purchase Databento makes no progress on for ``max_wait_seconds``
+    is left for later (still paid for) while the others are downloaded.
 
     ``on_file(path)``, when given, is called as soon as each day's file is downloaded and checked,
     BEFORE the next one is fetched: the caller imports (and deletes) it there, so a long range needs
@@ -268,7 +273,6 @@ def download_plan(
     folder = download_folder(out_root)
     ceiling = confirmed_cost.quantize(CENT, rounding="ROUND_CEILING")
     patient = {"sleep": sleep, "progress": progress, "cancel": cancel}
-    fetch = {**patient, "on_file": on_file}
     fresh = Decimal("0")
     for start, end in plan.runs:
         fresh += _patiently(lambda s=start, e=end: client.get_cost(range_request(s, e, plan.rth_only)),
@@ -309,28 +313,27 @@ def download_plan(
         bought.append((label, job))
         if index < len(plan.runs):
             sleep(SUBMIT_PAUSE_SECONDS)                    # gentle on Databento's purchase endpoint
-    # 2. days paid for earlier: download only (their jobs are the oldest, so usually ready first)
+    # 2. days paid for earlier and the days just bought: download each as soon as Databento has it
+    #    ready, whichever comes first, so one slow purchase never holds back the others.
     by_job: dict[str, list[str]] = {}
     for day, job in plan.paid_days:
         by_job.setdefault(job, []).append(day)
-    for job, days in by_job.items():
-        _wait_for(client, job, f"the earlier purchase {job}", progress=progress, cancel=cancel, sleep=sleep,
-                  poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds)
-        stamps = {day.replace("-", "") for day in days}
-        listing = _patiently(lambda j=job: client.list_files(j), "the file list", job_id=job, **patient)
-        wanted = [item for item in data_files(listing) if any(s in item.filename for s in stamps)]
-        files += _fetch(client, wanted, folder / job, **fetch)
-    # 3. the days just bought: wait for, download and hand over each in turn
-    for number, (label, job) in enumerate(bought, 1):
-        where = f" (day {number} of {len(bought)})" if len(bought) > 1 else ""
-        _wait_for(client, job, label + where, progress=progress, cancel=cancel, sleep=sleep,
-                  poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds)
-        listing = _patiently(lambda j=job: client.list_files(j), "the file list", job_id=job, **patient)
-        files += _fetch(client, data_files(listing), folder / job, **fetch)
+    waiting = [_Purchase(f"{', '.join(days)} (bought earlier)", job, frozenset(d.replace("-", "") for d in days))
+               for job, days in by_job.items()]
+    waiting += [_Purchase(label, job) for label, job in bought]
+    fetched, stalled, failed = _fetch_as_ready(
+        client, waiting, folder, progress=progress, cancel=cancel, sleep=sleep, poll_seconds=poll_seconds,
+        max_wait_seconds=max_wait_seconds, on_file=on_file)
+    files += fetched
+    problems: list[str] = []
     if stopped_buying is not None:
-        raise DatabentoError(
-            f"Only {len(bought)} of {len(plan.runs)} purchases went through; every day already paid for was "
-            f"downloaded. {stopped_buying}")
+        problems.append(f"Only {len(bought)} of {len(plan.runs)} purchases went through; the days already paid "
+                        f"for were downloaded as Databento had them ready. {stopped_buying}")
+    problems += failed
+    if stalled:
+        problems.append(" ".join(stalled) + f" {_PAID_NOTE}")
+    if problems:
+        raise DatabentoError(" ".join(problems))
     _emit(progress, "done", f"Downloaded {len(files)} file(s); importing them now.", 1, 1)
     return files
 
@@ -374,34 +377,88 @@ def _fetch(
     return paths
 
 
-def _wait_for(
-    client: HistoricalClient, job_id: str, label: str, *, progress: ProgressSink | None,
-    cancel: Callable[[], bool] | None, sleep: Callable[[float], None], poll_seconds: float, max_wait_seconds: float,
-) -> None:
-    waited = 0.0
-    silent = 0
-    while True:
-        try:
-            state: str | None = client.job_state(job_id)
+@dataclass(frozen=True, slots=True)
+class _Purchase:
+    """One Databento job being waited for: its label for the user, and which days to take from it."""
+
+    label: str
+    job: str
+    stamps: frozenset[str] | None = None   # YYYYMMDD of the days wanted, or None for every data file
+
+
+def _fetch_as_ready(
+    client: HistoricalClient, waiting: Sequence[_Purchase], folder: Path, *, progress: ProgressSink | None,
+    cancel: Callable[[], bool] | None, sleep: Callable[[float], None], poll_seconds: float,
+    max_wait_seconds: float, on_file: Callable[[Path], None] | None,
+) -> tuple[list[Path], list[str], list[str]]:
+    """Download each purchase as soon as Databento has prepared it, whichever is ready first.
+
+    Returns the files, the purchases given up on while still paid for (Databento made no progress
+    for ``max_wait_seconds``, or stopped answering), and the purchases Databento ended without data.
+    On 2026-11-15 one day sat "processing" for hours while the days bought after it would have been
+    ready; waiting in date order would have held them all back.
+    """
+    pending = list(waiting)
+    total = len(pending)
+    files: list[Path] = []
+    stalled: list[str] = []
+    failed: list[str] = []
+    waited = 0.0                 # since the last purchase became ready
+    silent = 0                   # rounds in a row in which Databento answered about none of them
+    while pending:
+        _stop_if(cancel, before_buying=False, job_id=pending[0].job)
+        ready: _Purchase | None = None
+        states: dict[str, str] = {}
+        for item in pending:
+            try:
+                states[item.job] = client.job_state(item.job)
+            except DatabentoUnreachable:
+                continue
+            if states[item.job] == "done":
+                ready = item
+                break
+        for item in [item for item in pending if item.job in states and states[item.job] not in _LIVE_STATES]:
+            pending.remove(item)
+            failed.append(f"Databento job {item.job} for {item.label} ended as {states[item.job]!r}; check the "
+                          "price again to buy it again.")
+        if ready is not None:
+            pending.remove(ready)
+            listing = _patiently(lambda j=ready.job: client.list_files(j), "the file list", job_id=ready.job,
+                                 sleep=sleep, progress=progress, cancel=cancel)
+            wanted = [item for item in data_files(listing)
+                      if ready.stamps is None or any(stamp in item.filename for stamp in ready.stamps)]
+            files += _fetch(client, wanted, folder / ready.job, progress=progress, cancel=cancel, sleep=sleep,
+                            on_file=on_file)
+            waited, silent = 0.0, 0
+            continue                     # ask again at once: another may be ready by now
+        if not pending:
+            break
+        if states:
             silent = 0
-        except DatabentoUnreachable:
-            silent += 1             # a paid job: a silent Databento is waited out, not given up on
+        else:
+            silent += 1                  # a paid job: a silent Databento is waited out, not given up on
             if silent > SILENT_POLLS:
-                raise DatabentoError(f"Databento stopped answering while preparing {label}. {_PAID_NOTE}") from None
-            state = None
-        if state == "done":
-            return
-        if state is not None and state not in _LIVE_STATES:
-            raise DatabentoError(
-                f"Databento job {job_id} for {label} ended as {state!r}; check the price again to buy it again.")
+                stalled += [f"Databento stopped answering while preparing {item.label}." for item in pending]
+                break
         if waited >= max_wait_seconds:
-            raise DatabentoError(
-                f"Databento is still preparing {label} after {int(waited // 60)} minutes. {_PAID_NOTE}")
-        _stop_if(cancel, before_buying=False, job_id=job_id)
-        _emit(progress, "waiting", f"Databento is preparing {label} ({state})" if state is not None
-              else f"Databento did not answer about {label}; asking again", 0, 0)
-        sleep(poll_seconds)
-        waited += poll_seconds
+            stalled += [f"Databento is still preparing {item.label} after {int(waited // 60)} minutes."
+                        for item in pending]
+            break
+        first = pending[0]
+        if not states:
+            message = f"Databento did not answer about {first.label}; asking again"
+        elif len(pending) == 1:
+            message = f"Databento is preparing {first.label} ({states.get(first.job, 'no answer')})"
+        else:
+            names = ", ".join(item.label for item in pending[:3])
+            more = f" and {len(pending) - 3} more" if len(pending) > 3 else ""
+            message = (f"Databento is preparing {names}{more} ({total - len(pending)} of {total} "
+                       "downloaded so far)")
+        _emit(progress, "waiting", message, total - len(pending), total)
+        pause = max(poll_seconds, POLL_SECONDS_PER_PURCHASE * len(pending))
+        sleep(pause)
+        waited += pause
+    return files, stalled, failed
 
 
 def _patiently(

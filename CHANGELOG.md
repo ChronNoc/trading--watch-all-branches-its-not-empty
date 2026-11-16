@@ -13,8 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   you confirm the price, every day is bought straight away (a second apart), so Databento prepares
   them side by side; then each is downloaded and imported in turn as before. Bought one at a time, a
   15-day purchase waited for 15 preparations end to end (one trading day took more than 15 minutes on
-  2026-11-15). If a later purchase fails, the days already bought are still downloaded and imported
-  before the run says why it stopped.
+  2026-11-15). Each day is then downloaded and imported as soon as Databento has it ready, whichever
+  comes first: on 2026-11-15 one day sat "processing" for hours, and waiting in date order would have
+  held back every day after it. A day Databento makes no progress on for 4 hours is left for later
+  (still paid for; the next Check price and Buy downloads it without paying) while the others come in.
+  If a later purchase fails, the days already bought are still downloaded and imported before the run
+  says why it stopped.
 - **Imported days are processed in one read each, by themselves** (`app/research/import_pipeline.py`,
   new `app/research/session_pass.py`). A day's replay labels, the entry research of both strategy
   grids and the machine-learning rows of every stop/target size now all come from ONE replay of the

@@ -94,6 +94,7 @@ class FakeDatabento:
         self.broken_downloads = 0             # downloads whose connection drops halfway
         self.submit_reply_lost = False        # the purchase goes through, but its reply never arrives
         self.submit_never_arrives = False     # the purchase request itself is lost: nothing is bought
+        self.slow_jobs: dict[str, int] = {}   # job id -> status checks before it is done (else polls_until_done)
 
     # the opener the client calls
     def __call__(self, request: urllib.request.Request, timeout: float) -> FakeResponse:
@@ -127,7 +128,8 @@ class FakeDatabento:
             if job.get("expired"):
                 return self.json(json.dumps({"id": query["job_id"], "state": "expired"}))
             job["polls"] = int(job["polls"]) + 1  # type: ignore[call-overload]
-            state = "done" if job["polls"] > self.polls_until_done else "processing"
+            needed = self.slow_jobs.get(query["job_id"], self.polls_until_done)
+            state = "done" if job["polls"] > needed else "processing"
             return self.json(json.dumps({"id": query["job_id"], "state": state}))
         if endpoint == "batch.list_files":
             return self.json(json.dumps(self.listing(query["job_id"])))
@@ -603,7 +605,7 @@ def test_every_day_is_bought_before_the_first_one_is_waited_for(tmp_path: Path, 
     assert len(buys) == 3 and buys[-1] < calls.index("batch.get_job_details")
     assert pauses.count(downloads.SUBMIT_PAUSE_SECONDS) == 2            # a second between purchases
     assert [p.name for p in files] == [f"glbx-mdp3-2025071{d}.mbp-10.csv.zst" for d in (5, 6, 7)]
-    assert any("(day 2 of 3)" in message for message in events)
+    assert any("(0 of 3 downloaded so far)" in message for message in events)
     assert len(fake.bought()) == 3
 
 
@@ -685,3 +687,59 @@ def test_a_refused_purchase_still_delivers_the_days_paid_earlier(tmp_path: Path,
     assert "payment or credit" in str(raised.value)
     assert handed == ["glbx-mdp3-20250715.mbp-10.csv.zst"]
     assert read_ledger(download_folder(raw)) == {"2025-07-15": "GLBX-0001"}
+
+
+# --- each purchase is downloaded as soon as it is ready (2026-11-15: one day sat "processing" for hours) --
+
+
+def test_purchases_are_downloaded_in_the_order_databento_finishes_them(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = FakeDatabento()
+    fake.slow_jobs = {"GLBX-0001": 4}                  # the first day bought is the last one ready
+    raw = tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 17), now=NOW, rth_only=True)
+    handed: list[str] = []
+    files = download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None,
+                          on_file=lambda path: handed.append(path.name))
+    assert handed == [f"glbx-mdp3-2025071{d}.mbp-10.csv.zst" for d in (6, 7, 5)]
+    assert len(files) == 3 and len(fake.bought()) == 3
+
+
+def test_a_purchase_databento_never_finishes_does_not_hold_back_the_others(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = FakeDatabento()
+    fake.slow_jobs = {"GLBX-0001": 10**6}              # stuck at Databento
+    raw = tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 17), now=NOW, rth_only=True)
+    handed: list[str] = []
+    with pytest.raises(DatabentoError, match="still preparing 2025-07-15") as raised:
+        download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None,
+                      poll_seconds=10, max_wait_seconds=60, on_file=lambda path: handed.append(path.name))
+    assert "already paid for" in str(raised.value) and "2025-07-16" not in str(raised.value)
+    assert handed == ["glbx-mdp3-20250716.mbp-10.csv.zst", "glbx-mdp3-20250717.mbp-10.csv.zst"]
+    assert len(fake.bought()) == 3                     # the stuck day stays paid: never bought again
+    assert read_ledger(download_folder(raw)) == {"2025-07-15": "GLBX-0001", "2025-07-16": "GLBX-0002",
+                                                 "2025-07-17": "GLBX-0003"}
+
+
+def test_the_wait_limit_counts_from_the_last_purchase_that_became_ready(tmp_path: Path, monkeypatch) -> None:
+    """Databento preparing one day after another is progress, not a stall."""
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = FakeDatabento()
+    fake.slow_jobs = {"GLBX-0001": 4, "GLBX-0002": 8, "GLBX-0003": 12}   # ready one after another
+    raw = tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 17), now=NOW, rth_only=True)
+    files = download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None,
+                          poll_seconds=10, max_wait_seconds=50)
+    assert len(files) == 3
+
+
+def test_many_purchases_are_not_asked_about_more_than_once_every_two_seconds_each(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = FakeDatabento()
+    raw = tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 7), date(2025, 7, 18), now=NOW, rth_only=True)
+    assert len(plan.runs) == 10
+    pauses: list[float] = []
+    download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=pauses.append, poll_seconds=10)
+    assert max(pauses) == downloads.POLL_SECONDS_PER_PURCHASE * 10

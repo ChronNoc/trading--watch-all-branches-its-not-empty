@@ -88,8 +88,11 @@ Need a specific range instead? Use the command line (below).
 
 When you confirm, every day of the purchase is bought at once (a second apart), so Databento prepares
 them side by side; bought one at a time, each day waited for the one before it (a single trading day
-took more than 15 minutes to prepare on 2026-11-15). Each day is then imported as soon as its file is
-downloaded, and the file is deleted once the day is in, before the next one is fetched. A long range therefore needs free space for one day's download at a
+took 15 minutes to over 2 hours to prepare on 2026-11-15). Each day is then downloaded as soon as
+Databento has it ready, whichever comes first, so one slow day never holds back the others; if
+Databento makes no progress for 4 hours, the run stops with the waiting days still paid for, and the
+next **Check price** and **Buy** downloads them without paying again. Each day is imported as soon as
+its file is downloaded, and the file is deleted once the day is in, before the next one is fetched. A long range therefore needs free space for one day's download at a
 time (1.5–2.7 GB) plus about 450 MB per day kept, and a run that stops part-way has already imported
 every day it downloaded.
 
