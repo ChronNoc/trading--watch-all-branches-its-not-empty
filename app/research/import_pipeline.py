@@ -232,10 +232,20 @@ def _day_imported(raw_root: Path, day: str) -> bool:
 
 
 def purchased_days_still_arriving(raw_root: Path) -> int:
-    """How many bought Databento days are still downloading or importing (0: none on the way)."""
-    from app.importers.databento_download import download_folder, read_ledger
+    """How many bought Databento days are still downloading or importing (0: none on the way).
+
+    While a buy/download run is going (it records itself), at least 1; once it has ended, 0, even if
+    a bought day never arrived (Databento still preparing it: the next run fetches it). Without that
+    record (an importer from before 2026-11-16), the ledger's age decides.
+    """
+    from app.importers.databento_download import download_folder, download_run_active, read_ledger
 
     folder = download_folder(Path(raw_root).resolve())
+    active = download_run_active(folder)
+    if active is not None:
+        if not active:
+            return 0
+        return max(1, sum(1 for day in read_ledger(folder) if not _day_imported(raw_root, day)))
     try:
         age = time.time() - (folder / "jobs.json").stat().st_mtime
     except OSError:

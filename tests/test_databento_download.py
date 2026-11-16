@@ -743,3 +743,58 @@ def test_many_purchases_are_not_asked_about_more_than_once_every_two_seconds_eac
     pauses: list[float] = []
     download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=pauses.append, poll_seconds=10)
     assert max(pauses) == downloads.POLL_SECONDS_PER_PURCHASE * 10
+
+
+# --- a run records itself, so training starts once it is over (not hours later) ------------------
+
+
+def test_a_run_says_it_is_going_while_it_downloads_and_that_it_ended(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = FakeDatabento()
+    raw = tmp_path / "raw"
+    folder = download_folder(raw)
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 16), now=NOW, rth_only=True)
+    seen: list[object] = []
+
+    def on_file(path: Path) -> None:
+        state = downloads.download_run_state(folder) or {}
+        seen.append((state.get("running"), state.get("pid"), downloads.download_run_active(folder)))
+
+    download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None, on_file=on_file)
+    assert seen == [(True, os.getpid(), True)] * 2
+    assert downloads.download_run_active(folder) is False
+
+
+def test_a_run_that_fails_still_says_it_ended(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(downloads, "imported_days", lambda root: set())
+    fake = FakeDatabento()
+    fake.slow_jobs = {"GLBX-0001": 10**6}
+    raw = tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 15), now=NOW, rth_only=True)
+    with pytest.raises(DatabentoError, match="still preparing"):
+        download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda s: None,
+                      poll_seconds=10, max_wait_seconds=30)
+    assert downloads.download_run_active(download_folder(raw)) is False
+
+
+def test_a_recorded_run_whose_process_is_gone_or_replaced_is_over(tmp_path: Path) -> None:
+    import os
+
+    folder = tmp_path / ".databento_downloads"
+    assert downloads.download_run_active(folder) is None             # nothing ever recorded
+    folder.mkdir()
+    state = folder / downloads.RUN_STATE_FILE
+
+    def record(**fields: object) -> None:
+        state.write_text(json.dumps({"running": True, **fields}), encoding="utf-8")
+
+    record(pid=0)
+    assert downloads.download_run_active(folder) is False            # no such process
+    record(pid=os.getpid(), created=1.0)
+    assert downloads.download_run_active(folder) is False            # the number belongs to another process
+    downloads._write_run_state(folder, running=True)
+    assert downloads.download_run_active(folder) is True
+    state.write_text("{ broken", encoding="utf-8")
+    assert downloads.download_run_active(folder) is None

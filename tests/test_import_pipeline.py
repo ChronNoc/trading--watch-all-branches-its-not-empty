@@ -505,3 +505,22 @@ def test_models_train_once_when_a_purchase_has_finished_landing(
     assert pipeline.purchased_days_still_arriving(raw) == 0
     pipeline.run_import_pipeline(raw, [session_id], allow_training=True)
     assert trained == [1] and not pipeline.models_out_of_date(raw)
+
+
+def test_a_recorded_download_run_decides_when_purchased_days_stop_arriving(tmp_path: Path) -> None:
+    """Once the importer says its run is over, training need not wait for the ledger to grow old."""
+    from app.importers import databento_download as downloads
+
+    raw = tmp_path / "data" / "raw"
+    folder = raw.parent / ".databento_downloads"
+    downloads.write_ledger(folder, {"2026-10-26": "GLBX-STUCK"}, {"2026-10-26": "rth"})   # bought a minute ago
+    assert pipeline.purchased_days_still_arriving(raw) == 1            # no run recorded: the ledger decides
+    downloads._write_run_state(folder, running=True)
+    assert pipeline.purchased_days_still_arriving(raw) == 1            # the run is going
+    downloads.write_ledger(folder, {}, {})
+    assert pipeline.purchased_days_still_arriving(raw) == 1            # going, nothing bought yet: still wait
+    downloads.write_ledger(folder, {"2026-10-26": "GLBX-STUCK"}, {"2026-10-26": "rth"})
+    downloads._write_run_state(folder, running=False)
+    assert pipeline.purchased_days_still_arriving(raw) == 0            # over, a day still at Databento: train
+    (folder / downloads.RUN_STATE_FILE).write_text(json.dumps({"running": True, "pid": 0}), encoding="utf-8")
+    assert pipeline.purchased_days_still_arriving(raw) == 0            # its process is gone

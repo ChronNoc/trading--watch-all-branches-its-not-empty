@@ -48,6 +48,10 @@ RTH_WINDOW = (clock(9, 30), clock(16, 50))
 DATA_SUFFIX = ".csv.zst"
 DOWNLOAD_FOLDER = ".databento_downloads"   # beside data/raw, never inside it
 LEDGER_FILE = "jobs.json"
+# Written while a buy/download run is going and when it ends, so the import pipeline trains its
+# models once the run is over instead of guessing from the ledger's age (a run that stopped with a
+# day still at Databento left training waiting for hours).
+RUN_STATE_FILE = "download_run.json"
 CENT = Decimal("0.01")
 _LIVE_STATES = ("received", "queued", "processing", "done")
 # A slow reply or dropped connection on a call that buys nothing is tried again after these pauses
@@ -271,6 +275,20 @@ def download_plan(
     if plan.nothing_to_do:
         return []
     folder = download_folder(out_root)
+    _write_run_state(folder, running=True)
+    try:
+        return _buy_and_download(client, plan, folder, confirmed_cost=confirmed_cost, progress=progress,
+                                 cancel=cancel, sleep=sleep, poll_seconds=poll_seconds,
+                                 max_wait_seconds=max_wait_seconds, on_file=on_file)
+    finally:
+        _write_run_state(folder, running=False)
+
+
+def _buy_and_download(
+    client: HistoricalClient, plan: DownloadPlan, folder: Path, *, confirmed_cost: Decimal,
+    progress: ProgressSink | None, cancel: Callable[[], bool] | None, sleep: Callable[[float], None],
+    poll_seconds: float, max_wait_seconds: float, on_file: Callable[[Path], None] | None,
+) -> list[Path]:
     ceiling = confirmed_cost.quantize(CENT, rounding="ROUND_CEILING")
     patient = {"sleep": sleep, "progress": progress, "cancel": cancel}
     fresh = Decimal("0")
@@ -336,6 +354,54 @@ def download_plan(
         raise DatabentoError(" ".join(problems))
     _emit(progress, "done", f"Downloaded {len(files)} file(s); importing them now.", 1, 1)
     return files
+
+
+def download_run_state(folder: Path) -> dict[str, object] | None:
+    """The last buy/download run's state (``running``, ``pid``, ``created``), or None if none recorded."""
+    try:
+        state = json.loads((Path(folder) / RUN_STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def download_run_active(folder: Path) -> bool | None:
+    """True while a buy/download run is going, False once none is; None if no run ever recorded it.
+
+    A run whose process ended without saying so (killed, PC switched off) counts as over: the
+    recorded process must still be alive and be the same process (same start time).
+    """
+    from app.runtime.process_files import pid_alive, process_creation_time
+
+    state = download_run_state(folder)
+    if state is None:
+        return None
+    if not state.get("running"):
+        return False
+    try:
+        pid = int(state.get("pid", 0))  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return False
+    if not pid_alive(pid):
+        return False
+    created, recorded = process_creation_time(pid), state.get("created")
+    if created is not None and isinstance(recorded, (int, float)) and abs(created - recorded) > 2.0:
+        return False                                   # the number now belongs to another process
+    return True
+
+
+def _write_run_state(folder: Path, *, running: bool) -> None:
+    from app.runtime.process_files import process_creation_time
+
+    folder.mkdir(parents=True, exist_ok=True)
+    state = {"running": running, "pid": os.getpid(), "created": process_creation_time(os.getpid()),
+             "at": time.time()}
+    temporary = folder / f"{RUN_STATE_FILE}.{os.getpid()}.tmp"
+    try:
+        temporary.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(temporary, folder / RUN_STATE_FILE)
+    except OSError:
+        temporary.unlink(missing_ok=True)              # best effort: the pipeline falls back to the ledger
 
 
 def data_files(files: Sequence[RemoteFile]) -> list[RemoteFile]:
