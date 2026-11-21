@@ -63,6 +63,9 @@ def parse_args(argv: Sequence[str] | None = None) -> SessionVolatilityConfig:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Refresh the cache and print what the walk-forward regime can and cannot say yet."""
+    from app.runtime.background_limits import apply_background_limits
+
+    apply_background_limits()
     config = parse_args(argv)
     cache_path = config.cache_path or default_cache_path(config.raw_root)
     summary = update_cache(

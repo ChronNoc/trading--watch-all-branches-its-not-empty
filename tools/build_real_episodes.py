@@ -35,6 +35,14 @@ def build_all(
     session_ids: frozenset[str] | None = None,
 ) -> tuple[list[BuildResult], Counter[str]]:
     """Build episodes for every eligible finalized session; return results."""
+    from app.runtime.heavy_work import heavy_work
+
+    with heavy_work(raw_root):
+        return _build_all(raw_root, processed_root, labels_root, config, session_ids)
+
+
+def _build_all(raw_root: Path, processed_root: Path, labels_root: Path, config: "EpisodeConfig | None",
+               session_ids: frozenset[str] | None) -> tuple[list[BuildResult], Counter[str]]:
     from app.research.episode_builder import EpisodeConfig
 
     catalog = build_catalog(raw_root)

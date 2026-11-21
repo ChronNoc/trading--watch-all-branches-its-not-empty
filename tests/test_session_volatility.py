@@ -39,31 +39,31 @@ def _ns(iso: str) -> int:
 
 
 def test_first_hour_window_follows_new_york_daylight_saving() -> None:
-    assert first_hour_window_ns(date(2026, 11, 6)) == (_ns("2026-11-06T14:30:00Z"), _ns("2026-11-06T15:30:00Z"))
+    assert first_hour_window_ns(date(2026, 11, 13)) == (_ns("2026-11-13T14:30:00Z"), _ns("2026-11-13T15:30:00Z"))
     assert first_hour_window_ns(date(2026, 7, 10)) == (_ns("2026-07-10T13:30:00Z"), _ns("2026-07-10T14:30:00Z"))
 
 
 def test_only_sessions_covering_the_whole_first_hour_count() -> None:
-    friday = date(2026, 11, 6)
+    friday = date(2026, 11, 13)
     # Covers 09:30-10:30 New York (14:30-15:30Z).
-    assert trading_days_with_full_first_hour("2026-11-05T23:00:00+00:00", "2026-11-06T21:00:00+00:00") == [friday]
+    assert trading_days_with_full_first_hour("2026-11-12T23:00:00+00:00", "2026-11-13T21:00:00+00:00") == [friday]
     # Starts at 10:00 New York: the first half hour is missing, so the range would be understated.
-    assert trading_days_with_full_first_hour("2026-11-06T15:00:00+00:00", "2026-11-06T21:00:00+00:00") == []
+    assert trading_days_with_full_first_hour("2026-11-13T15:00:00+00:00", "2026-11-13T21:00:00+00:00") == []
     # Stops before the hour ends.
-    assert trading_days_with_full_first_hour("2026-11-06T13:00:00+00:00", "2026-11-06T15:00:00+00:00") == []
+    assert trading_days_with_full_first_hour("2026-11-13T13:00:00+00:00", "2026-11-13T15:00:00+00:00") == []
 
 
 def test_coverage_tolerance_forgives_seconds_but_not_minutes() -> None:
-    friday = date(2026, 11, 6)
-    assert trading_days_with_full_first_hour("2026-11-06T14:30:30+00:00", "2026-11-06T16:00:00+00:00") == [friday]
-    assert trading_days_with_full_first_hour("2026-11-06T14:32:00+00:00", "2026-11-06T16:00:00+00:00") == []
+    friday = date(2026, 11, 13)
+    assert trading_days_with_full_first_hour("2026-11-13T14:30:30+00:00", "2026-11-13T16:00:00+00:00") == [friday]
+    assert trading_days_with_full_first_hour("2026-11-13T14:32:00+00:00", "2026-11-13T16:00:00+00:00") == []
 
 
 def test_weekends_and_unreadable_times_never_count() -> None:
     assert trading_days_with_full_first_hour("2026-11-07T14:00:00+00:00", "2026-11-07T16:00:00+00:00") == []  # Saturday
-    assert trading_days_with_full_first_hour(None, "2026-11-06T21:00:00+00:00") == []
-    assert trading_days_with_full_first_hour("not a time", "2026-11-06T21:00:00+00:00") == []
-    assert trading_days_with_full_first_hour("2026-11-06T21:00:00+00:00", "2026-11-06T13:00:00+00:00") == []
+    assert trading_days_with_full_first_hour(None, "2026-11-13T21:00:00+00:00") == []
+    assert trading_days_with_full_first_hour("not a time", "2026-11-13T21:00:00+00:00") == []
+    assert trading_days_with_full_first_hour("2026-11-13T21:00:00+00:00", "2026-11-13T13:00:00+00:00") == []
 
 
 # --- reading the first hour from parquet --------------------------------------------
@@ -81,18 +81,18 @@ def _write_trade_part(session: Path, index: int, rows: list[tuple[int, str]]) ->
 
 def test_sample_uses_only_trades_inside_the_window(tmp_path: Path) -> None:
     session = tmp_path / "s1"
-    _write_trade_part(session, 0, [(_ns("2026-11-06T14:00:00Z"), "100.00")])  # before the hour
+    _write_trade_part(session, 0, [(_ns("2026-11-13T14:00:00Z"), "100.00")])  # before the hour
     _write_trade_part(session, 1, [
-        (_ns("2026-11-06T14:30:00Z"), "200.00"),   # first instant is inside
-        (_ns("2026-11-06T14:45:00Z"), "205.25"),
-        (_ns("2026-11-06T15:29:59Z"), "199.50"),
+        (_ns("2026-11-13T14:30:00Z"), "200.00"),   # first instant is inside
+        (_ns("2026-11-13T14:45:00Z"), "205.25"),
+        (_ns("2026-11-13T15:29:59Z"), "199.50"),
     ])
     _write_trade_part(session, 2, [
-        (_ns("2026-11-06T15:30:00Z"), "300.00"),   # the end instant is excluded
-        (_ns("2026-11-06T16:00:00Z"), "50.00"),
+        (_ns("2026-11-13T15:30:00Z"), "300.00"),   # the end instant is excluded
+        (_ns("2026-11-13T16:00:00Z"), "50.00"),
     ])
 
-    sample = read_first_hour_sample(session, "s1", date(2026, 11, 6))
+    sample = read_first_hour_sample(session, "s1", date(2026, 11, 13))
 
     assert sample is not None
     assert (sample.ib_high, sample.ib_low, sample.trades) == (Decimal("205.25"), Decimal("199.50"), 3)
@@ -101,10 +101,10 @@ def test_sample_uses_only_trades_inside_the_window(tmp_path: Path) -> None:
 
 def test_sample_is_none_when_no_trade_prints_in_the_hour(tmp_path: Path) -> None:
     session = tmp_path / "s1"
-    _write_trade_part(session, 0, [(_ns("2026-11-06T16:00:00Z"), "100.00")])
+    _write_trade_part(session, 0, [(_ns("2026-11-13T16:00:00Z"), "100.00")])
 
-    assert read_first_hour_sample(session, "s1", date(2026, 11, 6)) is None
-    assert read_first_hour_sample(tmp_path / "missing", "x", date(2026, 11, 6)) is None
+    assert read_first_hour_sample(session, "s1", date(2026, 11, 13)) is None
+    assert read_first_hour_sample(tmp_path / "missing", "x", date(2026, 11, 13)) is None
 
 
 def test_files_outside_the_window_are_skipped_by_their_footers(
@@ -113,7 +113,7 @@ def test_files_outside_the_window_are_skipped_by_their_footers(
     """Cost must not grow with session length: only overlapping part files are read."""
     session = tmp_path / "s1"
     for index in range(30):  # 30 parts, only part 15 holds the first hour
-        hour = "2026-11-06T14:40:00Z" if index == 15 else f"2026-11-0{(index % 5) + 1}T03:00:00Z"
+        hour = "2026-11-13T14:40:00Z" if index == 15 else f"2026-11-{(index % 5) + 8:02d}T03:00:00Z"
         _write_trade_part(session, index, [(_ns(hour), f"{100 + index}.00")])
     reads: list[object] = []
     real_read_table = pq.read_table
@@ -124,7 +124,7 @@ def test_files_outside_the_window_are_skipped_by_their_footers(
 
     monkeypatch.setattr(pq, "read_table", counting_read_table)
 
-    sample = read_first_hour_sample(session, "s1", date(2026, 11, 6))
+    sample = read_first_hour_sample(session, "s1", date(2026, 11, 13))
 
     assert sample is not None and sample.ib_high == Decimal("115.00")
     assert len(reads) == 1
@@ -135,14 +135,14 @@ def test_files_outside_the_window_are_skipped_by_their_footers(
 
 def test_cache_round_trips_and_survives_damage(tmp_path: Path) -> None:
     cache = SessionVolatilityCache()
-    cache.put("a", "key1", [FirstHourSample("2026-11-06", "a", Decimal("205.25"), Decimal("199.50"), 3)])
+    cache.put("a", "key1", [FirstHourSample("2026-11-13", "a", Decimal("205.25"), Decimal("199.50"), 3)])
     path = tmp_path / "nested" / "cache.json"
 
     save_cache(path, cache)
     loaded = load_cache(path)
 
     assert loaded.is_current("a", "key1") and not loaded.is_current("a", "other-key")
-    assert loaded.all_samples() == [FirstHourSample("2026-11-06", "a", Decimal("205.25"), Decimal("199.50"), 3)]
+    assert loaded.all_samples() == [FirstHourSample("2026-11-13", "a", Decimal("205.25"), Decimal("199.50"), 3)]
     assert not list(path.parent.glob("*.tmp"))  # atomic write leaves no temp file
 
     path.write_text("{not json", encoding="utf-8")
@@ -152,11 +152,23 @@ def test_cache_round_trips_and_survives_damage(tmp_path: Path) -> None:
     assert load_cache(tmp_path / "absent.json").sessions == {}
 
 
+def test_reserved_volatility_ignores_old_samples_and_skips_parquet(tmp_path: Path) -> None:
+    reserved = "session_20261106T143000Z__databento"
+    cache = SessionVolatilityCache()
+    cache.put("unknown", "v1", [FirstHourSample("2026-11-04", "unknown", Decimal("11"), Decimal("9"), 2)])
+    cache.put(reserved, "v1", [FirstHourSample("2026-11-13", reserved, Decimal("11"), Decimal("9"), 2)])
+    cache.put("safe", "v1", [FirstHourSample("2026-11-13", "safe", Decimal("12"), Decimal("8"), 2)])
+    assert [sample.session_id for sample in cache.all_samples()] == ["safe"]
+    (tmp_path / "trades.parquet").write_bytes(b"invalid file must not be opened")
+    assert read_first_hour_sample(tmp_path, "unknown", date(2026, 11, 5)) is None
+    assert read_first_hour_sample(tmp_path, reserved, date(2026, 11, 13)) is None
+
+
 def test_one_malformed_cache_record_does_not_poison_the_rest() -> None:
     cache = SessionVolatilityCache(sessions={
-        "bad": {"key": "k", "samples": [{"trading_day": "2026-11-06"}]},
+        "bad": {"key": "k", "samples": [{"trading_day": "2026-11-13"}]},
         "good": {"key": "k", "samples": [
-            {"trading_day": "2026-11-06", "ib_high": "10", "ib_low": "5", "trades": 4},
+            {"trading_day": "2026-11-13", "ib_high": "10", "ib_low": "5", "trades": 4},
         ]},
     })
 
@@ -183,16 +195,16 @@ def _write_session(raw: Path, day: str, manifest: dict[str, object]) -> Path:
 
 def test_update_cache_analyses_new_sessions_once_and_skips_unfinished(tmp_path: Path) -> None:
     raw = tmp_path / "data" / "raw"
-    covering = _write_session(raw, "2026-11-06", _manifest(
-        "session_cover", "2026-11-05T23:00:00+00:00", "2026-11-06T21:00:00+00:00", 3))
+    covering = _write_session(raw, "2026-11-13", _manifest(
+        "session_cover", "2026-11-12T23:00:00+00:00", "2026-11-13T21:00:00+00:00", 3))
     _write_trade_part(covering, 0, [
-        (_ns("2026-11-06T14:35:00Z"), "200.00"), (_ns("2026-11-06T15:00:00Z"), "210.00"),
-        (_ns("2026-11-06T15:20:00Z"), "190.00"),
+        (_ns("2026-11-13T14:35:00Z"), "200.00"), (_ns("2026-11-13T15:00:00Z"), "210.00"),
+        (_ns("2026-11-13T15:20:00Z"), "190.00"),
     ])
-    _write_session(raw, "2026-11-06", _manifest(
-        "session_evening", "2026-11-06T22:00:00+00:00", "2026-11-06T23:00:00+00:00", 5))
-    _write_session(raw, "2026-11-06", _manifest(
-        "session_live", "2026-11-06T23:30:00+00:00", None, 5))
+    _write_session(raw, "2026-11-13", _manifest(
+        "session_evening", "2026-11-13T22:00:00+00:00", "2026-11-13T23:00:00+00:00", 5))
+    _write_session(raw, "2026-11-13", _manifest(
+        "session_live", "2026-11-13T23:30:00+00:00", None, 5))
     cache_path = tmp_path / "data" / "processed" / "session_volatility.json"
 
     first = update_cache(raw, cache_path)
@@ -207,8 +219,8 @@ def test_update_cache_analyses_new_sessions_once_and_skips_unfinished(tmp_path: 
 
 def test_update_cache_reports_a_damaged_session_and_keeps_going(tmp_path: Path) -> None:
     raw = tmp_path / "data" / "raw"
-    broken = _write_session(raw, "2026-11-06", _manifest(
-        "session_broken", "2026-11-05T23:00:00+00:00", "2026-11-06T21:00:00+00:00", 3))
+    broken = _write_session(raw, "2026-11-13", _manifest(
+        "session_broken", "2026-11-12T23:00:00+00:00", "2026-11-13T21:00:00+00:00", 3))
     folder = broken / "trade_parts"
     folder.mkdir()
     (folder / "part-000000.parquet").write_bytes(b"not parquet")
@@ -285,14 +297,14 @@ def test_thresholds_are_configurable_and_percentiles_not_points() -> None:
 
 def test_one_day_with_two_sessions_uses_the_fullest_recording() -> None:
     samples = [
-        FirstHourSample("2026-11-06", "partial", Decimal("110"), Decimal("100"), 50),
-        FirstHourSample("2026-11-06", "full", Decimal("150"), Decimal("100"), 5000),
+        FirstHourSample("2026-11-13", "partial", Decimal("110"), Decimal("100"), 50),
+        FirstHourSample("2026-11-13", "full", Decimal("150"), Decimal("100"), 5000),
     ]
 
     table = VolatilityRegimeTable.from_samples(samples)
 
     assert table.observed_days == 1
-    assert table._ranges[date(2026, 11, 6)] == Decimal("50")
+    assert table._ranges[date(2026, 11, 13)] == Decimal("50")
 
 
 def test_a_session_inherits_the_label_of_the_trading_day_it_starts_in() -> None:

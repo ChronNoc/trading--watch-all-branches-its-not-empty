@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -426,7 +426,7 @@ def _simple_session(root: Path, *, direction: str, outcome: str) -> Path:
         raise AssertionError(outcome)
     for event in events:
         recorder.record(event)
-    recorder.finalize(clean_shutdown=True)
+    recorder.finalize(clean_shutdown=True, ended_at_utc=start + timedelta(minutes=1))
     return recorder.session_dir
 
 
@@ -457,7 +457,7 @@ def _actual_clean_long_session(root: Path) -> Path:
     ]
     for event in events:
         recorder.record(event)
-    recorder.finalize(clean_shutdown=True)
+    recorder.finalize(clean_shutdown=True, ended_at_utc=start + timedelta(minutes=1))
     return recorder.session_dir
 
 

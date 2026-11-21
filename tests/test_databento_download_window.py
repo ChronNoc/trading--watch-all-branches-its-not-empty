@@ -180,9 +180,9 @@ def test_a_purchase_that_delivers_no_data_files_says_so_honestly(qtbot, tmp_path
     idle(qtbot, window)
     page.buy()
     idle(qtbot, window)
-    assert page.state_badge.text() == "NO DATA" and "no data files" in page.status_line.text()
+    assert page.state_badge.text() == "NOT DOWNLOADED" and "no data files" in page.status_line.text()
     assert "already imported" not in page.status_line.text()
-    assert page.price_line.text() == "Check the price to see what this would cost."
+    assert page.price_line.text() == "Check the price again before buying."
 
 
 def test_the_new_card_writes_no_colours_of_its_own() -> None:
@@ -224,7 +224,7 @@ class _SecondDayCorrupt(FakeDatabento):
 
 
 def test_days_are_imported_as_they_land_so_a_later_failure_keeps_them(qtbot, tmp_path: Path) -> None:
-    fake = _SecondDayCorrupt(daily_files(tmp_path, days=7))
+    fake = _SecondDayCorrupt(daily_files(tmp_path, days=7, trading_hours=True))
     fake.polls_until_done = 0
     window = make(qtbot, tmp_path, fake, whole_day=False)     # trading hours: one purchase per day
     page = window.page

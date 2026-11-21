@@ -16,10 +16,10 @@ from app.runtime.background_limits import (
 )
 
 
-@pytest.mark.parametrize(("cpus", "workers"), [(None, 1), (1, 1), (2, 1), (3, 2), (4, 2), (16, 10), (64, 10)])
-def test_background_workers_stay_below_the_cpu_ceiling(cpus, workers: int) -> None:
-    assert background_worker_cap(cpus) == workers <= BACKGROUND_MAX_WORKERS
-    assert BACKGROUND_CPU_PERCENT == 70
+@pytest.mark.parametrize("cpus", [None, 1, 2, 3, 4, 16, 64])
+def test_background_workers_stay_below_the_cpu_ceiling(cpus: int | None) -> None:
+    assert background_worker_cap(cpus) == BACKGROUND_MAX_WORKERS == 1
+    assert BACKGROUND_CPU_PERCENT == 60
 
 
 def test_a_limited_process_gets_one_thread_and_below_normal_priority() -> None:
@@ -58,7 +58,7 @@ def test_research_and_rebuild_workers_start_with_the_limits() -> None:
 
     from app.research import build_orchestrator, research_service
 
-    assert "initializer=research_worker_initializer" in inspect.getsource(research_service.ResearchService.run_batch)
+    assert "supervised_call(" in inspect.getsource(research_service.ResearchService._run_admitted_batch)
     assert "initializer=research_worker_initializer" in inspect.getsource(build_orchestrator.schedule_pending_builds)
 
 
@@ -128,5 +128,7 @@ def test_the_import_pipelines_workers_start_with_the_limits_and_end_with_their_p
     from app.research import import_pipeline
     from app.runtime import background_limits
 
-    assert "initializer=research_worker_initializer" in inspect.getsource(import_pipeline._run_replay_step)
+    from app.runtime import offline_supervisor
+    assert "supervised_call(" in inspect.getsource(import_pipeline._run_replay_step)
+    assert "research_worker_initializer()" in inspect.getsource(offline_supervisor._worker)
     assert "exit_with_parent()" in inspect.getsource(background_limits.research_worker_initializer)

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from app.importers.databento import imported_days
+from app.importers.databento_purchase import recover_submission, submission_lock, submit_once
 from app.importers.databento_api import (
     DatabentoError,
     DatabentoUnreachable,
@@ -83,6 +85,7 @@ class DownloadPlan:
     paid_days: tuple[tuple[str, str], ...]           # (day, job id): bought earlier, only to download
     already_imported: tuple[str, ...]                # days left out: already imported
     rth_only: bool = False                           # each day only RTH_WINDOW (one purchase per day)
+    ledger_snapshot: tuple[tuple[str, str, str], ...] = ()
 
     @property
     def total_cost(self) -> Decimal:
@@ -159,9 +162,24 @@ def missing_runs(days: Iterable[date]) -> list[tuple[date, date]]:
 def _read_document(folder: Path) -> dict[str, object]:
     try:
         document = json.loads((Path(folder) / LEDGER_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return document if isinstance(document, dict) else {}
+    except (OSError, ValueError) as error:
+        raise DatabentoError("The paid jobs ledger cannot be read. Restore it before buying again.") from error
+    try:
+        if not isinstance(document, dict) or not isinstance(document.get("days"), dict):
+            raise ValueError("invalid ledger")
+        days, hours = document["days"], document.get("hours", {})
+        if not isinstance(hours, dict) or any(
+            not isinstance(job, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", job)
+            or date.fromisoformat(day).isoformat() != day for day, job in days.items()
+        ) or any(day not in days or kind not in ("full", "rth") for day, kind in hours.items()):
+            raise ValueError("invalid paid job or hours")
+        if document.get("version") == 2 and days.keys() != hours.keys():
+            raise ValueError("missing paid hours")
+    except (ValueError, TypeError) as error:
+        raise DatabentoError("The paid jobs ledger is invalid. Restore it before buying again.") from error
+    return document
 
 
 def read_ledger(folder: Path) -> dict[str, str]:
@@ -194,6 +212,22 @@ def _covers(bought: str, rth_only: bool) -> bool:
     return bought == "full" or rth_only
 
 
+def _record_purchase(folder: Path, data: dict[str, str], job: str) -> None:
+    ledger, hours = read_ledger(folder), read_ledger_hours(folder)
+    day, end = date.fromisoformat(data["start"]), date.fromisoformat(data["end"])
+    while day < end:
+        ledger[str(day)] = job
+        hours[str(day)] = "rth" if data.get("from") else "full"
+        day += timedelta(days=1)
+    write_ledger(folder, ledger, hours)
+
+
+def _ledger_snapshot(first: date, last: date, ledger: dict[str, str],
+                     hours: dict[str, str]) -> tuple[tuple[str, str, str], ...]:
+    return tuple(sorted((day, job, hours.get(day, "full")) for day, job in ledger.items()
+                        if str(first) <= day <= str(last)))
+
+
 # --- plan -----------------------------------------------------------------------------------------
 
 
@@ -215,10 +249,17 @@ def plan_download(
         raise ValueError(f"Databento history goes up to yesterday (UTC): the last day can be {latest} at most.")
     if (last_day - first_day).days + 1 > MAX_DAYS_PER_PLAN:
         raise ValueError(f"At most {MAX_DAYS_PER_PLAN} days at a time.")
+    folder = download_folder(out_root)
+    intent = folder / "book_submission.json"
+    if intent.exists():
+        with submission_lock(folder):
+            recover_submission(intent, client, lambda data, job: _record_purchase(folder, data, job))
     imported = imported_days(out_root)
     every_day = [first_day + timedelta(days=offset) for offset in range((last_day - first_day).days + 1)]
     if rth_only:
-        every_day = [day for day in every_day if day.weekday() < 5]
+        from app.research.slow_rules.calendar import expected_minutes
+
+        every_day = [day for day in every_day if expected_minutes(day)]
     needed = [day for day in every_day if day.isoformat() not in imported]
     ledger = read_ledger(download_folder(out_root))
     bought_hours = read_ledger_hours(download_folder(out_root))
@@ -244,7 +285,8 @@ def plan_download(
         _emit(progress, "pricing", f"Asking Databento for the price ({index} of {len(runs)})", index - 1, len(runs))
         costs.append(client.get_cost(range_request(start, end, rth_only)))
     already = tuple(day.isoformat() for day in every_day if day.isoformat() in imported)
-    return DownloadPlan(first_day, last_day, tuple(runs), tuple(costs), tuple(paid), already, rth_only)
+    return DownloadPlan(first_day, last_day, tuple(runs), tuple(costs), tuple(paid), already, rth_only,
+                        _ledger_snapshot(first_day, last_day, ledger, bought_hours))
 
 
 # --- buy and download -----------------------------------------------------------------------------
@@ -275,13 +317,21 @@ def download_plan(
     if plan.nothing_to_do:
         return []
     folder = download_folder(out_root)
-    _write_run_state(folder, running=True)
-    try:
-        return _buy_and_download(client, plan, folder, confirmed_cost=confirmed_cost, progress=progress,
-                                 cancel=cancel, sleep=sleep, poll_seconds=poll_seconds,
-                                 max_wait_seconds=max_wait_seconds, on_file=on_file)
-    finally:
-        _write_run_state(folder, running=False)
+    with submission_lock(folder):
+        recover_submission(folder / "book_submission.json", client,
+                           lambda data, job: _record_purchase(folder, data, job))
+        snapshot = _ledger_snapshot(plan.first_day, plan.last_day, read_ledger(folder), read_ledger_hours(folder))
+        imported = imported_days(out_root)
+        dates_to_buy = (str(start + timedelta(days=i)) for start, end in plan.runs for i in range((end - start).days))
+        if snapshot != plan.ledger_snapshot or any(day in imported for day in dates_to_buy):
+            raise DatabentoError("Paid jobs or imported days changed after the quote. Check the price again.")
+        _write_run_state(folder, running=True)
+        try:
+            return _buy_and_download(client, plan, folder, confirmed_cost=confirmed_cost, progress=progress,
+                                     cancel=cancel, sleep=sleep, poll_seconds=poll_seconds,
+                                     max_wait_seconds=max_wait_seconds, on_file=on_file)
+        finally:
+            _write_run_state(folder, running=False)
 
 
 def _buy_and_download(
@@ -303,32 +353,29 @@ def _buy_and_download(
     # 1. new days: buy them ALL first (each purchase recorded at once), before anything is waited for
     #    or downloaded, so Databento prepares them side by side. Bought one at a time, 15 trading days
     #    took 15 preparations end to end (2026-11-15: 15-19 minutes for each day).
-    ledger = read_ledger(folder)
-    hours = read_ledger_hours(folder)
-    bought: list[tuple[str, str]] = []                  # (label, job id), in the plan's order
+    bought: list[_Purchase] = []
     stopped_buying: DatabentoError | None = None
     for index, (start, end) in enumerate(plan.runs, 1):
         _stop_if(cancel, before_buying=True)
         label = f"{start}" if (end - start).days == 1 else f"{start} to {end - timedelta(days=1)}"
         _emit(progress, "submitting", f"Buying {label} ({index} of {len(plan.runs)})", index - 1, len(plan.runs))
         request = range_request(start, end, plan.rth_only)
-        asked = datetime.now(UTC) - timedelta(minutes=5)   # margin for a clock that runs fast
-        try:
+        def submit(asked: datetime) -> str:
             try:
-                job = client.submit_job(request)           # the purchase: never repeated blindly
+                return client.submit_job(request)
             except DatabentoUnreachable:
-                job = _lost_purchase(client, request, label, asked, sleep=sleep, progress=progress)
+                return _lost_purchase(client, request, label, asked, sleep=sleep, progress=progress)
+
+        try:
+            job = submit_once(folder / "book_submission.json", request, str(plan.costs[index - 1]), submit,
+                              lambda data, paid_job: _record_purchase(folder, data, paid_job))
         except DatabentoError as error:
             if not bought and not plan.paid_days:
                 raise
             stopped_buying = error                         # keep what is paid for: fetch it, then say why
             break
-        for offset in range((end - start).days):
-            day = (start + timedelta(days=offset)).isoformat()
-            ledger[day] = job
-            hours[day] = "rth" if plan.rth_only else "full"
-        write_ledger(folder, ledger, hours)
-        bought.append((label, job))
+        dates = frozenset((start + timedelta(days=i)).strftime("%Y%m%d") for i in range((end - start).days))
+        bought.append(_Purchase(label, job, dates))
         if index < len(plan.runs):
             sleep(SUBMIT_PAUSE_SECONDS)                    # gentle on Databento's purchase endpoint
     # 2. days paid for earlier and the days just bought: download each as soon as Databento has it
@@ -338,7 +385,7 @@ def _buy_and_download(
         by_job.setdefault(job, []).append(day)
     waiting = [_Purchase(f"{', '.join(days)} (bought earlier)", job, frozenset(d.replace("-", "") for d in days))
                for job, days in by_job.items()]
-    waiting += [_Purchase(label, job) for label, job in bought]
+    waiting += bought
     fetched, stalled, failed = _fetch_as_ready(
         client, waiting, folder, progress=progress, cancel=cancel, sleep=sleep, poll_seconds=poll_seconds,
         max_wait_seconds=max_wait_seconds, on_file=on_file)
@@ -409,6 +456,33 @@ def data_files(files: Sequence[RemoteFile]) -> list[RemoteFile]:
     return sorted((item for item in files if item.filename.endswith(DATA_SUFFIX)), key=lambda item: item.filename)
 
 
+def receipt_path(path: Path) -> Path:
+    """Return the durable job/file receipt stored outside the cleanup directory."""
+    return path.parent.parent / "receipts" / path.parent.name / (path.name + ".json")
+
+
+def _publish_book_receipt(path: Path, remote: RemoteFile) -> None:
+    stamp = re.fullmatch(r"glbx-mdp3-(\d{8})\.mbp-10\.csv\.zst", path.name)
+    if not stamp:
+        return
+    day = datetime.strptime(stamp[1], "%Y%m%d").date()
+    folder = path.parent.parent
+    if read_ledger(folder).get(str(day)) != path.parent.name:
+        raise DatabentoError(f"Paid job ID does not match the owner of {path.name}.")
+    hours = read_ledger_hours(folder)[str(day)]
+    request = range_request(day, day + timedelta(days=1), hours == "rth")
+    digest = remote.sha256
+    if not digest:
+        raise DatabentoError(f"The provider checksum is missing for {path.name}. Its staged file is kept.")
+    receipt = {"job": path.parent.name, "filename": path.name, "request": request.fields(),
+               "sha256": digest, "size": path.stat().st_size}
+    target = receipt_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".tmp")
+    temporary.write_text(json.dumps(receipt, sort_keys=True), encoding="utf-8")
+    os.replace(temporary, target)
+
+
 def remove_downloads(paths: Iterable[Path]) -> None:
     """Delete downloaded files once they are imported (they can be several GB)."""
     for path in paths:
@@ -438,6 +512,7 @@ def _fetch(
             ),
             remote.filename, sleep=sleep, progress=progress, cancel=cancel,
         ))
+        _publish_book_receipt(paths[-1], remote)
         if on_file is not None:
             on_file(paths[-1])   # import (and delete) this day before downloading the next
     return paths
@@ -491,8 +566,25 @@ def _fetch_as_ready(
             pending.remove(ready)
             listing = _patiently(lambda j=ready.job: client.list_files(j), "the file list", job_id=ready.job,
                                  sleep=sleep, progress=progress, cancel=cancel)
-            wanted = [item for item in data_files(listing)
-                      if ready.stamps is None or any(stamp in item.filename for stamp in ready.stamps)]
+            wanted = data_files(listing)
+            if any(Path(item.filename).name != item.filename or "/" in item.filename or "\\" in item.filename
+                   for item in wanted):
+                raise DatabentoError(f"Unexpected filename in paid job {ready.job}.")
+            if ready.stamps is not None:
+                from app.research.slow_rules.calendar import expected_minutes
+
+                daily: dict[str, RemoteFile] = {}
+                for item in wanted:
+                    match = re.fullmatch(r"glbx-mdp3-(\d{8})\.mbp-10\.csv\.zst", item.filename)
+                    if match is None or match[1] in daily:
+                        raise DatabentoError(f"Unexpected or duplicate MBP-10 delivery file {item.filename}.")
+                    daily[match[1]] = item
+                required = {stamp for stamp in ready.stamps if expected_minutes(datetime.strptime(stamp, "%Y%m%d").date())}
+                missing = sorted(required - daily.keys())
+                if missing:
+                    failed.append(f"Paid job {ready.job} has no data files for scheduled dates {', '.join(missing)}. "
+                                  "Check price to resume the paid job.")
+                wanted = [item for stamp, item in daily.items() if stamp in ready.stamps]
             files += _fetch(client, wanted, folder / ready.job, progress=progress, cancel=cancel, sleep=sleep,
                             on_file=on_file)
             waited, silent = 0.0, 0

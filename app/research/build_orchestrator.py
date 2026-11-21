@@ -94,7 +94,13 @@ def build_signature(session_dir: Path) -> dict[str, object]:
     }
 
 
-def needs_build(session_id: str, session_dir: Path, processed_root: Path) -> tuple[bool, str]:
+def build_outputs(session_id: str, processed_root: Path, labels_root: Path) -> tuple[Path, ...]:
+    """Return the expected artifacts, including empty ledgers for valid zero-trade sessions."""
+    return (processed_root / f"{session_id}.build.json", processed_root / f"{session_id}.decisions.jsonl",
+            processed_root / f"{session_id}.episodes.jsonl", labels_root / f"{session_id}.labels.jsonl")
+
+
+def needs_build(session_id: str, session_dir: Path, processed_root: Path, labels_root: Path | None = None) -> tuple[bool, str]:
     """Return (needs_build, reason) by comparing current inputs to the last build.
 
     A rebuild is required when there is no prior summary or any source, code,
@@ -120,6 +126,8 @@ def needs_build(session_id: str, session_dir: Path, processed_root: Path) -> tup
         return True, "entry mode changed"
     if prior.get("replay_policy") != signature["replay_policy"]:
         return True, "replay policy changed"
+    if any(not path.is_file() for path in build_outputs(session_id, processed_root, labels_root or processed_root.parent / "labels")):
+        return True, "missing episode, decision or label output"
     return False, "up to date"
 
 
@@ -130,7 +138,7 @@ def build_finalized_session(
     labels_root: Path,
 ) -> BuildStatus:
     """Build one session's episodes if needed; never touch an active recording."""
-    with session_build(entry, processed_root) as plan:
+    with session_build(entry, processed_root, labels_root) as plan:
         if isinstance(plan, BuildStatus):
             return plan
         try:
@@ -142,7 +150,7 @@ def build_finalized_session(
 
 
 @contextmanager
-def session_build(entry: SessionEntry, processed_root: Path):
+def session_build(entry: SessionEntry, processed_root: Path, labels_root: Path | None = None):
     """Decide whether a session needs its episodes built, holding its build lock meanwhile.
 
     Yields a final :class:`BuildStatus` when there is nothing to build (an active recording, an
@@ -162,7 +170,7 @@ def session_build(entry: SessionEntry, processed_root: Path):
         if not acquired:
             yield BuildStatus(entry.session_id, OUTCOME_SKIPPED_BUSY, "another automatic builder owns this session")
             return
-        required, reason = needs_build(entry.session_id, session_dir, processed_root)
+        required, reason = needs_build(entry.session_id, session_dir, processed_root, labels_root)
         if required:
             yield reason
             return
@@ -250,6 +258,13 @@ def run_pending_builds(
     labels_root: Path,
 ) -> list[BuildStatus]:
     """Build every finalized, eligible session whose inputs changed. Idempotent."""
+    from app.runtime.heavy_work import heavy_work
+
+    with heavy_work(raw_root):
+        return _build_pending(raw_root, processed_root, labels_root)
+
+
+def _build_pending(raw_root: Path, processed_root: Path, labels_root: Path) -> list[BuildStatus]:
     catalog = build_catalog(raw_root)
     statuses: list[BuildStatus] = []
     for entry in catalog:
@@ -281,8 +296,9 @@ def schedule_pending_builds(
         try:
             with ProcessPoolExecutor(max_workers=1, initializer=research_worker_initializer) as pool:
                 statuses = pool.submit(run_pending_builds, raw_root, processed_root, labels_root).result()
-        except (BrokenProcessPool, OSError):   # the child could not start or died: build here, as before
-            statuses = run_pending_builds(raw_root, processed_root, labels_root)
+        except (BrokenProcessPool, OSError):
+            # A later maintenance cycle retries. Never fall back to computing in the recorder.
+            statuses = []
         if done_callback is not None:
             done_callback(statuses)
 

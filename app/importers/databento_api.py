@@ -273,7 +273,7 @@ class HistoricalClient:
             if not isinstance(job, Mapping):
                 continue
             if (str(job.get("dataset")) == wanted["dataset"] and str(job.get("schema")) == wanted["schema"]
-                    and wanted["symbols"] in str(job.get("symbols"))
+                    and job.get("symbols") in (wanted["symbols"], [wanted["symbols"]])
                     and _same_moment(job.get("start"), wanted["start"])
                     and _same_moment(job.get("end"), wanted["end"])
                     and job.get("id")):
@@ -377,7 +377,7 @@ class HistoricalClient:
     @staticmethod
     def _digest_ok(path: Path, remote: RemoteFile) -> bool:
         if not remote.sha256:
-            return True
+            return False  # A same-size local file is insufficient evidence for a resumed download.
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             for chunk in iter(lambda: stream.read(_CHUNK), b""):

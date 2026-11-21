@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -34,7 +34,7 @@ def _session(raw_root: Path, minute: int) -> None:
                     "previous_size": "0", "new_size": str(i % 40 + 1)})
         rec.record({"timestamp_ns": base + i * 1_000_000 + 1, "price": f"{price:.2f}", "size": "1",
                     "aggressor_side": "buy" if i % 2 else "sell", "instrument": "MNQ", "sequence_id": i + 1})
-    rec.finalize(clean_shutdown=True)
+    rec.finalize(clean_shutdown=True, ended_at_utc=rec.session_start_utc + timedelta(minutes=15))
 
 
 def _service(tmp_path: Path, **kwargs: object) -> ResearchService:
@@ -44,7 +44,7 @@ def _service(tmp_path: Path, **kwargs: object) -> ResearchService:
     )
 
 
-def test_jobs_actually_execute_in_multiple_worker_processes(tmp_path: Path) -> None:
+def test_jobs_execute_out_of_process_under_the_single_worker_cap(tmp_path: Path) -> None:
     """Real proof: research jobs run in child processes, not the parent."""
     for minute in (10, 20, 30, 40):
         _session(tmp_path / "raw", minute)
@@ -58,7 +58,7 @@ def test_jobs_actually_execute_in_multiple_worker_processes(tmp_path: Path) -> N
         pids.append(data["worker_pid"])
     assert len(pids) == 4, "all four (session, candidate) jobs must complete"
     assert all(pid != os.getpid() for pid in pids), "jobs must run out-of-process"
-    assert len(set(pids)) >= 2, "work must be spread across multiple worker processes"
+    assert service.status().requested_workers == 1
 
 
 def test_serial_and_parallel_results_are_identical(tmp_path: Path) -> None:
@@ -253,6 +253,28 @@ def _fake_job_result(state_dir: Path, *, key: str, mtime_offset: float = 0.0) ->
     if mtime_offset:
         stat = path.stat()
         os.utime(path, (stat.st_atime, stat.st_mtime + mtime_offset))
+
+
+def test_reserved_cached_jobs_cannot_repopulate_ledger_after_restart(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    for key, sid, day in (("safe", "july", "2026-07-15"),
+                          ("sealed_id", "session_20261104T143000Z", "2026-07-15"),
+                          ("sealed_day", "legacy", "2026-11-06")):
+        _fake_job_result(state, key=key)
+        path = state / "job_results" / f"{key}.json"
+        job = json.loads(path.read_text(encoding="utf-8"))
+        job["session_id"] = sid
+        job["setups"][0]["trading_day"] = day
+        path.write_text(json.dumps(job), encoding="utf-8")
+    service = _service(tmp_path)
+    results = service.load_persisted_results()
+    assert [result.session_id for result in results] == ["july"]
+    assert [s.session_id for result in results for s in result.setups] == ["july"]
+    service.persist_ledgers(results)
+    ledger = state / "ledgers" / "canonical_candidate_raw.json"
+    assert [row["session_id"] for row in json.loads(ledger.read_text())["trades"]] == ["july"]
+    service.persist_ledgers([])
+    assert json.loads(ledger.read_text())["trades"] == []
 
 
 def test_restart_restores_results_and_empty_cycle_never_zeroes_totals(tmp_path: Path) -> None:

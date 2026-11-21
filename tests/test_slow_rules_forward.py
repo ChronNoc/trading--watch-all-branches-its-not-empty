@@ -19,6 +19,7 @@ import pytest
 from app.research.slow_rules import forward, prereg, service
 from app.research.slow_rules.bars import NEW_YORK, NS, MinuteBars, write_store
 from app.research.slow_rules.local_bars import LocalDays, local_session
+from app.research.slow_rules.calendar import expected_minutes
 
 DELAY_NS = 900 * NS
 
@@ -41,7 +42,7 @@ def write_recording(raw: Path, day: date, prices: object, *, live: bool = False,
         "price": [f"{values[minute]:.2f}" for minute in range(minutes)],
         "size": ["1"] * minutes,
         "aggressor_side": ["buy"] * minutes,
-        "instrument": ["MNQZ6" if live else "MNQ.v.0"] * minutes,
+        "instrument": ["MNQZ6"] * minutes,
         "sequence_id": list(range(minutes)),
     }), folder / "trades.parquet")
     start = datetime.fromtimestamp((stamps[0] - 60 * NS) / NS, tz=UTC)
@@ -159,9 +160,10 @@ def _store(path: Path, days: int, *, start: date = date(2016, 1, 4)) -> None:
     stamps, closes = [], []
     day, made, level = start, 0, 1000.0
     while made < days:
-        if day.weekday() < 5:
-            path_ = level * np.exp(np.cumsum(rng.normal(0, 0.0006, 390)))
-            stamps += [_minute_ns(day, minute) for minute in range(390)]
+        minutes = expected_minutes(day)
+        if minutes:
+            path_ = level * np.exp(np.cumsum(rng.normal(0, 0.0006, minutes)))
+            stamps += [_minute_ns(day, minute) for minute in range(minutes)]
             closes += list(path_)
             level = float(path_[-1])
             made += 1
@@ -187,10 +189,19 @@ def test_the_test_runs_when_bars_change_and_says_when_history_is_short(tmp_path:
 def test_the_first_run_with_enough_history_is_official_and_never_overwritten(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(prereg, "MIN_SESSIONS_EACH_SIDE", 100)
+    monkeypatch.setattr(prereg, "DATA_START", date(2017, 6, 1))
     monkeypatch.setattr(prereg, "NULL_DRAWS", 500)
     paths = service.Paths(tmp_path / "data" / "raw")
     _store(paths.store("NQ"), 600, start=date(2017, 6, 1))
     _store(paths.store("ES"), 600, start=date(2017, 6, 1))
+    from app.importers import databento_bars
+    from app.research.slow_rules.bars import read_store, sessions
+    end = sessions(read_store(paths.store("NQ")))[-1].day + timedelta(days=1)
+    evidence = [{"symbol": symbol, "start": "2017-06-01", "end": end.isoformat(), "coverage_version": 1, "imported": True,
+                 "coverage_start": "2017-06-01", "coverage_end_exclusive": end.isoformat(), "schema": "ohlcv-1m",
+                 "study_last_full_day": (end - timedelta(days=1)).isoformat(), "files": [{"sha256": "a" * 64}]}
+                for symbol in prereg.SYMBOLS.values()]
+    monkeypatch.setattr(databento_bars, "read_bars_ledger", lambda root: evidence)
     first = service.run_test(paths, now=datetime(2026, 11, 20, tzinfo=UTC))
     assert first is not None and first["coverage"]["enough"] and paths.official.exists()
     official = json.loads(paths.official.read_text(encoding="utf-8"))

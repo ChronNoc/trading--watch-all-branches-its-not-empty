@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
+from app.research.session_catalog import RESERVED_RESEARCH_DAYS, build_catalog, reserved_session_id
+
 _REAL_PROVENANCES = frozenset({"REAL_DELAYED", "REAL_REPLAY", "REAL_REALTIME"})
 _COMPLETED_OUTCOMES = frozenset({"target_first", "stop_first", "timeout_exit"})
 
@@ -49,18 +51,28 @@ class CompletedRealOutcome:
         """Return whether all structural real-ledger gates remain satisfied."""
         return (
             self.provenance == "REAL_DELAYED"
+            and self.trading_day not in RESERVED_RESEARCH_DAYS
+            and not reserved_session_id(self.session_id)
             and self.outcome in _COMPLETED_OUTCOMES
             and self.direction in {"long", "short"}
         )
 
 
-def load_completed_real_outcomes(processed_root: Path) -> tuple[CompletedRealOutcome, ...]:
+def load_completed_real_outcomes(
+    processed_root: Path, *, reserved_sessions: frozenset[str] | None = None,
+) -> tuple[CompletedRealOutcome, ...]:
     """Load only v2 episode files whose own provenance gates are all true."""
     if not processed_root.is_dir():
         return ()
+    if reserved_sessions is None:
+        reserved_sessions = frozenset(entry.session_id for entry in build_catalog(processed_root.parent / "raw")
+                                      if entry.reserved_for_research)
     outcomes: list[CompletedRealOutcome] = []
     seen_setup_ids: set[tuple[str, str]] = set()
     for path in sorted(processed_root.glob("*.episodes.jsonl")):
+        session_id = path.name.removesuffix(".episodes.jsonl")
+        if session_id in reserved_sessions or reserved_session_id(session_id):
+            continue
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -68,7 +80,10 @@ def load_completed_real_outcomes(processed_root: Path) -> tuple[CompletedRealOut
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(record, dict):
+            if (not isinstance(record, dict)
+                    or str(record.get("session_id")) in reserved_sessions
+                    or reserved_session_id(str(record.get("session_id")))
+                    or str(record.get("trading_day")) in RESERVED_RESEARCH_DAYS):
                 continue
             outcome = _parse(record)
             if outcome is None or not outcome.eligible_for_ledger:

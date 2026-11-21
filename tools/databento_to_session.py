@@ -188,6 +188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     legacy.add_argument("--trades", type=Path, help="ignored: the order-book file already contains every trade")
     legacy.add_argument("--batch", type=Path, help="same as passing the folder")
     args = parser.parse_args(argv)
+    from app.runtime.background_limits import apply_background_limits
+
+    apply_background_limits()
 
     if args.selftest:
         return _selftest()

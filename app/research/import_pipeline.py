@@ -9,8 +9,8 @@ For the requested sessions it runs two steps:
 
 1. **Replay.** Each session is read ONCE (``app.research.session_pass``), and that one pass
    produces everything that needs its events: the episode labels, the entry-signal research of
-   every candidate, and the training rows of every label size. Sessions are independent of
-   each other, so they run side by side in one worker pool, largest first. Training-eligible
+   every candidate, and the training rows of every label size. A single worker processes
+   sessions one at a time, largest first. Training-eligible
    sessions that were not requested but have no stored rows yet get their rows the same way.
 
 2. **Models.** Datasets are assembled from the stored rows, the challenger models are
@@ -40,30 +40,30 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
-from contextlib import contextmanager
+
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
+from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Sequence
 
 from app.machine_learning.training_progress import DEFAULT_PROGRESS_PATH, TrainingProgress
-from app.runtime.background_limits import (
-    BACKGROUND_CPU_PERCENT,
-    background_worker_cap,
-    research_worker_initializer,
-)
+from app.runtime.heavy_work import exclusive_file as _exclusive_runner, heavy_work
+from app.runtime.background_limits import BACKGROUND_CPU_PERCENT
+from app.runtime.offline_supervisor import WorkerStalled, supervised_call, work_advanced
 
 if TYPE_CHECKING:
     from app.machine_learning.challenger_pipeline import DatasetBuildConfig, SessionRowsStatus
-    from app.research.auto_research import ResearchResult
+    from app.research.auto_research import AcceptedSetup, ResearchResult
     from app.research.build_orchestrator import BuildStatus
     from app.research.research_service import ResearchJob
     from app.research.session_catalog import SessionEntry
 
 # Raise when the pipeline itself changes what it produces for a session, so sessions processed
 # by the older pipeline are queued again by themselves.
-PIPELINE_VERSION = 2
+PIPELINE_VERSION = 3
 # Sessions brought in from history files carry this provenance; live recordings are processed by
 # the recording backend's own builders.
 IMPORTED_PROVENANCE = "REAL_REPLAY"
@@ -278,12 +278,16 @@ def models_out_of_date(raw_root: Path) -> bool:
         record = json.loads(_models_record_path(raw_root).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         record = {}
-    if not isinstance(record, dict) or record.get("revision") != _data_revision(raw_root):
+    if not isinstance(record, dict) or record.get("schedule_key") != _model_schedule_key(raw_root):
         return True
-    return record.get("status") != "done" and int(str(record.get("attempts", 0) or 0)) < MAX_ATTEMPTS
+    if record.get("status") == "done":
+        return not _evidence_present(raw_root, record.get("evidence", {}))
+    return int(str(record.get("attempts", 0) or 0)) < MAX_ATTEMPTS
 
 
-def _record_models(raw_root: Path, revision: str, problem: str) -> None:
+def _record_models(raw_root: Path, revision: str, problem: str, schedule_key: str | None = None,
+                   report_files: dict[str, int] | None = None) -> None:
+    from app.research.model_evidence import records
     path = _models_record_path(raw_root)
     try:
         previous = json.loads(path.read_text(encoding="utf-8"))
@@ -292,6 +296,9 @@ def _record_models(raw_root: Path, revision: str, problem: str) -> None:
     same = isinstance(previous, dict) and previous.get("revision") == revision
     record = {
         "revision": revision,
+        "schedule_key": schedule_key or _model_schedule_key(raw_root),
+        "evidence": {f"models/{name}": size for receipt in records(raw_root.parent / "models", revision)
+                     for name, size in receipt["files"].items()} | (report_files or {}),
         "status": "failed" if problem else "done",
         "attempts": (int(str(previous.get("attempts", 0) or 0)) if same else 0) + 1,
         "problem": problem,
@@ -330,47 +337,6 @@ def _launch_runner(raw_root: Path) -> None:
     subprocess.Popen(command, **kwargs)  # noqa: S603 - fixed local module, no shell
 
 
-@contextmanager
-def _exclusive_runner(lock_path: Path) -> Iterator[bool]:
-    """Best-effort cross-platform single-runner lock released by the OS on crash."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = lock_path.open("a+b")
-    acquired = False
-    try:
-        handle.seek(0)
-        if handle.tell() == 0:
-            handle.write(b"0")
-            handle.flush()
-        handle.seek(0)
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
-        except (OSError, BlockingIOError):
-            acquired = False
-        yield acquired
-    finally:
-        if acquired:
-            try:
-                handle.seek(0)
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        handle.close()
-
 
 def run_queued_import_pipelines(raw_root: Path) -> int:
     """Drain queued requests for ``raw_root``; return completed batch count."""
@@ -379,31 +345,45 @@ def run_queued_import_pipelines(raw_root: Path) -> int:
     with _exclusive_runner(state_root / "import_pipeline.lock") as acquired:
         if not acquired:
             return 0
-        completed = 0
-        while True:
+        with ExitStack() as waiting:
+            def mark_waiting() -> None:
+                # Independent of the active job's progress. The OS clears the indicator after a crash.
+                waiting.enter_context(_exclusive_runner(progress_path_for(raw_root).with_suffix(".queue.lock")))
+
+            with heavy_work(raw_root, on_wait=mark_waiting):
+                waiting.close()
+                return _drain_requests(raw_root)
+
+
+def _drain_requests(raw_root: Path) -> int:
+    """Claim and retire durable requests only after this worker holds the compute slot."""
+    completed = 0
+    while True:
+        requests, files = _claim_requests(raw_root)
+        if not requests:
+            # Close the enqueue-vs-release race: a request arriving while we
+            # were checking sees the lock, then this second check consumes it.
+            time.sleep(1.0)
             requests, files = _claim_requests(raw_root)
             if not requests:
-                # Close the enqueue-vs-release race: a request arriving while we
-                # were checking sees the lock, then this second check consumes it.
-                time.sleep(1.0)
-                requests, files = _claim_requests(raw_root)
-                if not requests:
-                    return completed
-            ids = tuple(sorted({sid for request in requests for sid in request.session_ids}))
-            allow_training = any(request.allow_training for request in requests)
-            try:
-                run_import_pipeline(raw_root, ids, allow_training=allow_training)
-            except Exception as error:
-                TrainingProgress(progress_path_for(raw_root)).fail(
-                    f"Automatic import pipeline failed: {type(error).__name__}: {error}"
-                )
-                for path in files:
-                    path.replace(path.with_suffix(".failed.json"))
-                raise
-            else:
-                for path in files:
-                    path.unlink(missing_ok=True)
-                completed += 1
+                return completed
+        ids = tuple(sorted({sid for request in requests for sid in request.session_ids}))
+        allow_training = any(request.allow_training for request in requests)
+        try:
+            due, train = _remaining_request(raw_root, ids, allow_training)
+            if due or train:
+                run_import_pipeline(raw_root, due, allow_training=train)
+        except Exception as error:
+            TrainingProgress(progress_path_for(raw_root)).fail(
+                f"Automatic import pipeline failed: {type(error).__name__}: {error}"
+            )
+            for path in files:
+                path.replace(path.with_suffix(".failed.json"))
+            raise
+        else:
+            for path in files:
+                path.unlink(missing_ok=True)
+            completed += 1
 
 
 def _read_request(path: Path) -> ImportPipelineRequest:
@@ -414,6 +394,31 @@ def _read_request(path: Path) -> ImportPipelineRequest:
         allow_training=bool(payload.get("allow_training", False)),
         requested_at_utc=str(payload.get("requested_at_utc", "")),
     )
+
+
+def _remaining_request(raw_root: Path, ids: tuple[str, ...], allow_training: bool) -> tuple[tuple[str, ...], bool]:
+    """Recheck durable results under the worker lease, including requests from an older scheduler."""
+    from app.research.session_catalog import build_catalog
+
+    entries = {entry.session_id: entry for entry in build_catalog(raw_root)}
+    settings = _settings_fingerprint()
+    due: list[str] = []
+    for sid in ids:
+        entry = entries.get(sid)
+        if entry is None:
+            due.append(sid)
+            continue
+        record = _read_record(raw_root, sid)
+        if entry.reserved_for_research:
+            if record.get("status") != "reserved" or not _evidence_present(raw_root, record.get("evidence")):
+                due.append(sid)
+            continue
+        if _session_needs_processing(raw_root, entry, settings, record):
+            due.append(sid)
+        elif (allow_training and entry.eligible_for_model_training and record.get("status") == "done"
+              and not _rows_known_stored(raw_root, entry, settings)):
+            due.append(sid)
+    return tuple(due), allow_training and (bool(due) or models_out_of_date(raw_root))
 
 
 def _claim_requests(raw_root: Path) -> tuple[list[ImportPipelineRequest], list[Path]]:
@@ -480,21 +485,25 @@ def _rows_known_stored(raw_root: Path, entry: "SessionEntry", settings: dict[str
         marker = json.loads(_rows_marker_path(raw_root, entry.session_id).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(marker, dict) and marker.get("fingerprint") == session_fingerprint(entry, settings)
+    return (isinstance(marker, dict) and marker.get("fingerprint") == session_fingerprint(entry, settings)
+            and bool(marker.get("evidence")) and _evidence_present(raw_root, marker["evidence"]))
 
 
-def _remember_rows_stored(raw_root: Path, entry: "SessionEntry", settings: dict[str, object]) -> None:
+def _remember_rows_stored(raw_root: Path, entry: "SessionEntry", settings: dict[str, object],
+                          evidence: dict[str, int]) -> None:
     path = _rows_marker_path(raw_root, entry.session_id)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps({"fingerprint": session_fingerprint(entry, settings)}), encoding="utf-8")
+        temporary.write_text(json.dumps({"fingerprint": session_fingerprint(entry, settings), "evidence": evidence}),
+                             encoding="utf-8")
         os.replace(temporary, path)
     except OSError:
         pass                # only a shortcut: without it the next run checks the session properly
 
 
-def _record_attempt(raw_root: Path, session_id: str, fingerprint: str, problems: list[str]) -> None:
+def _record_attempt(raw_root: Path, session_id: str, fingerprint: str, problems: list[str],
+                    evidence: dict[str, int] | None = None) -> None:
     """Save how processing ``session_id`` ended; attempts count up while its inputs stay the same."""
     previous = _read_record(raw_root, session_id)
     same_inputs = previous.get("fingerprint") == fingerprint
@@ -504,16 +513,27 @@ def _record_attempt(raw_root: Path, session_id: str, fingerprint: str, problems:
         "status": "failed" if problems else "done",
         "attempts": (int(str(previous.get("attempts", 0) or 0)) if same_inputs else 0) + 1,
         "problems": problems,
+        "evidence": evidence or {},
         "finished_at_utc": datetime.now(UTC).isoformat(),
     })
 
 
+@lru_cache(maxsize=1)
+def _model_library_versions() -> dict[str, str]:
+    versions = {}
+    for package in ("numpy", "scikit-learn", "scipy", "pyarrow"):
+        try:
+            versions[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            versions[package] = "unavailable"
+    return versions
+
+
 def _settings_fingerprint() -> dict[str, object]:
     """Everything besides a session's own files that decides what processing it yields."""
-    from app.machine_learning.challenger_pipeline import LABEL_CONTRACT_VERSION, SESSION_ROWS_VERSION
+    from app.machine_learning.challenger_pipeline import LABEL_CONTRACT_VERSION, SESSION_ROWS_VERSION, row_builder_sha256
     from app.machine_learning.feature_contract import FEATURE_CONTRACT_VERSION
     from app.machine_learning.pooled_training import MODEL_KINDS
-    from app.research.autonomous_proposer import RESEARCH_GRID
     from app.research.build_orchestrator import _episode_config
     from app.research.episode_builder import (
         BUILDER_VERSION,
@@ -532,7 +552,10 @@ def _settings_fingerprint() -> dict[str, object]:
         "replay_policy": replay_policy_tag(config),
         "research_candidates": sorted(candidate.config_hash for candidate in current_paper_candidates()),
         "legacy_research_candidates": sorted(candidate.config_hash for candidate in DEFAULT_CANDIDATES),
-        "training_grid": [list(size) for size in RESEARCH_GRID],
+        "training_grid": [cfg.to_json_dict() for cfg in training_grid_configs()],
+        "evaluation_sha256": _model_code_sha256(),
+        "row_builder_sha256": row_builder_sha256(),
+        "model_libraries": _model_library_versions(),
         "model_kinds": list(MODEL_KINDS),
         "feature_contract": FEATURE_CONTRACT_VERSION,
         "label_contract": LABEL_CONTRACT_VERSION,
@@ -541,16 +564,18 @@ def _settings_fingerprint() -> dict[str, object]:
 
 
 def session_fingerprint(entry: "SessionEntry", settings: dict[str, object] | None = None) -> str:
-    """A cheap identity of "this session, processed this way": no file is read, only listed."""
+    """Identify session inputs using metadata without reading their event contents."""
     from app.research.replay_loader import session_stream_paths
+    from app.runtime.file_identity import change_stamp
 
     files = []
-    for path in session_stream_paths(entry.manifest_path.parent):
+    for path in (entry.manifest_path, *session_stream_paths(entry.manifest_path.parent)):
         try:
             stat = path.stat()
         except OSError:
             continue
-        files.append([path.name, stat.st_size, stat.st_mtime_ns])
+        files.append([path.relative_to(entry.manifest_path.parent).as_posix(), stat.st_size,
+                      stat.st_mtime_ns, change_stamp(path, stat), stat.st_dev, stat.st_ino])
     core = {
         "session_id": entry.session_id,
         "files": files,
@@ -586,14 +611,26 @@ def unprocessed_sessions(raw_root: Path) -> list["SessionEntry"]:
     if not owned:
         return []
     settings = _settings_fingerprint()
-    waiting: list[SessionEntry] = []
-    for entry in owned:
-        record = _read_record(raw_root, entry.session_id)
-        if record.get("fingerprint") != session_fingerprint(entry, settings):
-            waiting.append(entry)
-        elif record.get("status") != "done" and int(str(record.get("attempts", 0) or 0)) < MAX_ATTEMPTS:
-            waiting.append(entry)
-    return waiting
+    return [entry for entry in owned
+            if _session_needs_processing(raw_root, entry, settings, _read_record(raw_root, entry.session_id))]
+
+
+def _session_needs_processing(raw_root: Path, entry: "SessionEntry", settings: dict[str, object],
+                              record: dict[str, object]) -> bool:
+    if record.get("fingerprint") != session_fingerprint(entry, settings):
+        return True
+    if record.get("status") == "done":
+        return not _evidence_present(raw_root, record.get("evidence", {}))
+    return int(str(record.get("attempts", 0) or 0)) < MAX_ATTEMPTS
+
+
+def _evidence_present(raw_root: Path, evidence: object) -> bool:
+    if not isinstance(evidence, dict):
+        return False
+    try:
+        return all((raw_root.parent / name).stat().st_size == size for name, size in evidence.items())
+    except OSError:
+        return False
 
 
 def enqueue_unprocessed_sessions(raw_root: Path, *, launch: bool = True) -> Path | None:
@@ -645,6 +682,7 @@ class _ReplayOutcome:
     research: "ResearchResult | None" = None
     scoreboard: list[dict[str, object]] = field(default_factory=list)
     checked: int = 0                       # sessions the self-check looked at
+    evidence: dict[str, dict[str, int]] = field(default_factory=dict)
 
     def fail(self, session_id: str, detail: str) -> None:
         self.failed.setdefault(session_id, []).append(detail)
@@ -719,6 +757,15 @@ def training_grid_configs() -> tuple["DatasetBuildConfig", ...]:
     return tuple(dataset_config_for(target, stop) for target, stop in RESEARCH_GRID)
 
 
+def _replay_one(raw_root: Path, job: _ReplayJob) -> object:
+    from app.research.session_pass import run_session_pass
+
+    data = raw_root.parent
+    return run_session_pass(
+        job.entry, raw_root=raw_root, processed_root=data / "processed", labels_root=data / "labels",
+        models_root=data / "models", build_labels=job.build_labels, research_jobs=job.batch, row_configs=job.row_configs)
+
+
 def _run_replay_step(
     raw_root: Path,
     entries: Sequence["SessionEntry"],
@@ -738,7 +785,7 @@ def _run_replay_step(
     )
     from app.research.research_service import DEFAULT_CANDIDATES, ResearchService, current_paper_candidates
     from app.research.session_catalog import build_catalog
-    from app.research.session_pass import SessionPassResult, run_session_pass
+    from app.research.session_pass import SessionPassResult
 
     data_root = raw_root.parent
     outcome = _ReplayOutcome()
@@ -781,21 +828,11 @@ def _run_replay_step(
     done_weight = 0.0
     finished = 0
     shown = 0.0
-    cap = background_worker_cap(os.cpu_count())
-    if live_recording_active(raw_root):
-        cap = max(1, cap // 2)          # the live recording comes first: half the workers while it runs
-    outcome.workers = max(1, min(cap, len(jobs)))
+    outcome.workers = 1
     pace = _ReplayPace(data_root / "research_state" / "import_pipeline_pace.json")
-    futures: dict[Future[object], _ReplayJob] = {}
-    started: dict[Future[object], float] = {}
 
-    def show(running: Sequence[Future[object]] = ()) -> None:
+    def show(under_way: float = 0.0) -> None:
         nonlocal shown
-        now = time.time()
-        under_way = sum(
-            pace.share_done(futures[future].weight, now - started[future]) * futures[future].weight
-            for future in running if future in started
-        )
         shown = max(shown, (done_weight + under_way) / total_weight)
         progress.overall(
             f"Step 1 - replaying {len(jobs)} session(s), each read once: {finished} done, "
@@ -834,7 +871,10 @@ def _run_replay_step(
             if rows.outcome == "failed":
                 outcome.fail(sid, f"training rows failed: {rows.detail}")
             else:
-                _remember_rows_stored(raw_root, job.entry, settings)
+                evidence = {Path(name).relative_to(raw_root.parent).as_posix(): Path(name).stat().st_size
+                            for name in rows.artifacts}
+                _remember_rows_stored(raw_root, job.entry, settings, evidence)
+                outcome.evidence.setdefault(sid, {}).update(evidence)
             said.append(f"training rows built for {rows.sizes} size(s), {rows.rows} rows" if rows.outcome == "built"
                         else f"training rows {'already stored' if rows.outcome == 'stored' else 'failed'}")
         if result.replays > 1:
@@ -842,37 +882,26 @@ def _run_replay_step(
         return "; ".join(said) or "nothing to do"
 
     show()
-    if jobs:
-        processed_root, labels_root = data_root / "processed", data_root / "labels"
-        with ProcessPoolExecutor(max_workers=outcome.workers, initializer=research_worker_initializer) as pool:
-            for job in jobs:
-                futures[pool.submit(
-                    run_session_pass, job.entry, raw_root=raw_root, processed_root=processed_root,
-                    labels_root=labels_root, models_root=data_root / "models", build_labels=job.build_labels,
-                    research_jobs=job.batch, row_configs=job.row_configs)] = job
-            pending = set(futures)
-            claims_refreshed = time.time()
-            while pending:
-                done, pending = wait(pending, timeout=10.0, return_when=FIRST_COMPLETED)
-                now = time.time()
-                for future in (*pending, *done):
-                    if future not in started and (future.running() or future.done()):
-                        started[future] = now
-                if now - claims_refreshed >= 30.0:      # a day replays for longer than a claim's lease
-                    claims_refreshed = now
-                    for future in pending:
-                        if futures[future].batch:
-                            service.keep_claims_alive(futures[future].batch)
-                for future in done:
-                    job = futures[future]
-                    error = future.exception()
-                    line = settle(job, None if error is not None else future.result(), error)
-                    pace.note(job.weight, now - started[future])
-                    done_weight += job.weight
-                    finished += 1
-                    progress.note_result(job.session_id, line)
-                show(tuple(pending))
-        pace.save()
+    for job in jobs:
+        started = time.monotonic()
+
+        def refresh() -> None:
+            service.keep_claims_alive(job.batch)
+            elapsed = time.monotonic() - started
+            show(job.weight * pace.share_done(job.weight, elapsed))
+
+        try:
+            result = supervised_call(_replay_one, raw_root, job, on_tick=refresh)
+        except (RuntimeError, WorkerStalled) as error:
+            line = settle(job, None, error)
+        else:
+            line = settle(job, result, None)
+        pace.note(job.weight, time.monotonic() - started)
+        done_weight += job.weight
+        finished += 1
+        progress.note_result(job.session_id, line)
+        show()
+    pace.save()
     with _progress_heartbeat(progress):     # ledgers are rebuilt from every persisted result
         outcome.research = service.aggregate_persisted(checkpoint)
         _self_check(entries, service, legacy, processed_root=data_root / "processed", outcome=outcome)
@@ -888,7 +917,8 @@ def _self_check(entries, service, legacy, *, processed_root: Path, outcome: _Rep
     of either grid may still be waiting for it. Anything missing is a problem of that session: it
     is reported and the session is tried again on a later run.
     """
-    from app.research.build_orchestrator import OUTCOME_SKIPPED_INELIGIBLE
+    from app.research.build_orchestrator import OUTCOME_SKIPPED_INELIGIBLE, build_outputs
+    from app.research.auto_research import SessionRef, research_pair_key
     from app.research.episode_builder import BUILDER_VERSION
 
     requested = frozenset(entry.session_id for entry in entries)
@@ -903,6 +933,20 @@ def _self_check(entries, service, legacy, *, processed_root: Path, outcome: _Rep
             summary = {}
         if not isinstance(summary, dict) or summary.get("builder_version") != BUILDER_VERSION:
             outcome.fail(entry.session_id, "self-check: no labels from the current label builder")
+            continue
+        files = list(build_outputs(entry.session_id, processed_root, processed_root.parent / "labels"))
+        if entry.eligible_for_order_flow_replay:
+            ref = SessionRef(entry.session_id, entry.manifest_path.parent, entry.provenance)
+            for grid in (service, legacy):
+                signature = grid._signature_fn(ref)
+                for candidate in grid.candidates:
+                    key = research_pair_key(entry.session_id, candidate.config_hash, signature)
+                    files.append(grid.state_dir / "job_results" / f"{key}.json")
+        for path in files:
+            if not path.is_file():
+                outcome.fail(entry.session_id, f"self-check: missing {path.name}")
+                continue
+            outcome.evidence.setdefault(entry.session_id, {})[path.relative_to(processed_root.parent).as_posix()] = path.stat().st_size
     if not requested:
         return
     waiting: dict[str, int] = {}
@@ -917,20 +961,49 @@ def _scoreboard(service, grids) -> list[dict[str, object]]:  # noqa: ANN001
     """Every strategy variant's result over all sessions with results, after costs, per contract."""
     results = service.load_persisted_results()
     rows: list[dict[str, object]] = []
+    ids = [{result.session_id for result in results if result.config_hash == candidate.config_hash}
+           for _, candidates in grids for candidate in candidates]
+    common = set.intersection(*ids) if ids else set()
     for grid_name, candidates in grids:
         for candidate in candidates:
             mine = [result for result in results if result.config_hash == candidate.config_hash]
             setups = [setup for result in mine for setup in result.setups]
+            matched = [setup for result in mine if result.session_id in common for setup in result.setups]
+            account = _one_position_summary(matched) if common else None
             rows.append({
                 "grid": grid_name,
                 "variant": candidate.label,
                 "sessions": len({result.session_id for result in mine}),
                 "trades": len(setups),
+                "common_sessions": sorted(common), "account": account,
                 "wins": sum(1 for setup in setups if setup.net_pnl_per_contract > 0),
                 "net_usd_per_contract": str(sum((setup.net_pnl_per_contract for setup in setups), Decimal("0"))),
                 "total_r": str(sum((setup.r_multiple for setup in setups), Decimal("0"))),
             })
     return rows
+
+
+def _one_position_summary(setups: Sequence["AcceptedSetup"]) -> dict[str, object] | None:
+    """Compute one-contract realized equity from fills with known entry and exit times."""
+    if any(s.entry_ts_ns is None or s.exit_ts_ns is None or s.exit_ts_ns < s.entry_ts_ns for s in setups):
+        return None
+    equity = peak = drawdown = Decimal(0)
+    daily: dict[str, Decimal] = {}
+    taken = 0
+    available = prior_entry = -1
+    for setup in sorted(setups, key=lambda s: (s.entry_ts_ns, s.decision_ts_ns, s.session_id, s.direction)):
+        if setup.entry_ts_ns < available or setup.entry_ts_ns == prior_entry:
+            continue
+        prior_entry, available = setup.entry_ts_ns, setup.exit_ts_ns
+        taken += 1
+        equity += setup.net_pnl_per_contract
+        peak = max(peak, equity)
+        drawdown = max(drawdown, peak - equity)
+        daily[setup.trading_day] = daily.get(setup.trading_day, Decimal(0)) + setup.net_pnl_per_contract
+    return {"trades": taken, "overlapping_skipped": len(setups) - taken, "net_usd": str(equity),
+            "max_closed_drawdown_usd": str(drawdown), "traded_days": len(daily),
+            "daily_net_usd": {day: str(net) for day, net in sorted(daily.items())},
+            "net_usd_extra_two_ticks": str(equity - Decimal("1.00") * taken)}
 
 
 # --- Step 2: models -------------------------------------------------------------------------------
@@ -949,6 +1022,7 @@ class _ModelStepProgress:
         self.verdicts: list[str] = []
 
     def _show(self, doing: str) -> None:
+        work_advanced(force=True)
         share = self._done / self._total if self._total else 0.0
         number = min(self._total, self._done + 1) if self._total else 0
         self._progress.overall(
@@ -970,10 +1044,12 @@ class _ModelStepProgress:
 
     def begin_session(self, session_id: str, events_before: int) -> None:
         del session_id, events_before
+        work_advanced()
         self._progress.heartbeat()
 
     def events(self, done_in_session: int) -> None:
         del done_in_session
+        work_advanced()
         self._progress.heartbeat()
 
     def heartbeat(self) -> None:
@@ -998,16 +1074,25 @@ class _ModelStepProgress:
 
 
 def _run_model_step(
-    raw_root: Path, progress: TrainingProgress, start_fraction: float, verdicts: list[str] | None = None,
-) -> dict[str, int]:
+    raw_root: Path, progress: TrainingProgress, start_fraction: float,
+) -> tuple[dict[str, int], list[str], str]:
+    try:
+        return supervised_call(_model_cycle, raw_root, progress, start_fraction)
+    finally:
+        progress.resume_published_progress()
+
+
+def _model_cycle(raw_root: Path, progress: TrainingProgress, start_fraction: float) -> tuple[dict[str, int], list[str], str]:
     # A fresh data fingerprint creates a governed new evidence generation;
     # importing a new day therefore revalidates rather than silently reusing
     # a verdict produced before that day existed.
     from app.research.autonomous_proposer import run_autonomous_cycle
+    from app.research.model_evidence import restore_missing
 
     data_root = raw_root.parent
     revision = _data_revision(raw_root)
     step = _ModelStepProgress(progress, start_fraction)
+    restore_missing(raw_root, data_root / "models", revision, step)
     result = run_autonomous_cycle(
         store_root=data_root / "autonomous",
         raw_root=raw_root,
@@ -1019,11 +1104,9 @@ def _run_model_step(
         progress=step,
         train_revision=revision,
     )
-    if verdicts is not None:
-        verdicts.extend(step.verdicts)
     if step.failures:
         raise RuntimeError(f"{step.failures} model(s) could not be trained; see the results list")
-    return result
+    return result, step.verdicts, revision
 
 
 # --- One request ----------------------------------------------------------------------------------
@@ -1031,6 +1114,11 @@ def _run_model_step(
 
 def run_import_pipeline(raw_root: Path, session_ids: Sequence[str], *, allow_training: bool) -> dict[str, object]:
     """Run replay, signal research, offline validation, and reporting."""
+    with heavy_work(raw_root):
+        return _process_imported_sessions(raw_root, session_ids, allow_training=allow_training)
+
+
+def _process_imported_sessions(raw_root: Path, session_ids: Sequence[str], *, allow_training: bool) -> dict[str, object]:
     from app.research.session_catalog import build_catalog
 
     started = time.time()
@@ -1039,12 +1127,15 @@ def run_import_pipeline(raw_root: Path, session_ids: Sequence[str], *, allow_tra
     progress = TrainingProgress(
         progress_path_for(raw_root), mirror_path=reports_root / "import_pipeline" / "current.md")
     selected = set(session_ids)
-    entries = [entry for entry in build_catalog(raw_root) if entry.session_id in selected]
+    requested = [entry for entry in build_catalog(raw_root) if entry.session_id in selected]
+    reserved = sorted(entry.session_id for entry in requested if entry.reserved_for_research)
+    entries = [entry for entry in requested if not entry.reserved_for_research]
+    only_reserved = bool(reserved) and not entries
     settings = _settings_fingerprint()
     fingerprints = {entry.session_id: session_fingerprint(entry, settings) for entry in entries}
 
     try:
-        replay = _run_replay_step(
+        replay = _ReplayOutcome() if only_reserved else _run_replay_step(
             raw_root, entries, allow_training=allow_training, progress=progress,
             replay_share=_REPLAY_SHARE if allow_training else 1.0)
     except Exception as error:
@@ -1056,10 +1147,14 @@ def run_import_pipeline(raw_root: Path, session_ids: Sequence[str], *, allow_tra
 
     autonomous: dict[str, int] = {}
     model_error = ""
+    revision = ""
+    schedule_key = ""
     models_deferred = ""
     verdicts: list[str] = []
     rows_failed = sorted(sid for sid, status in replay.rows.items() if status.outcome == "failed")
-    if allow_training and rows_failed:
+    if only_reserved:
+        progress.note_result("research", "Reserved sessions kept for the final independent check")
+    elif allow_training and rows_failed:
         # Training would replay those sessions again, one after another, inside this process.
         model_error = f"skipped: training rows are missing for {len(rows_failed)} session(s)"
         progress.note_result("models", model_error)
@@ -1068,21 +1163,13 @@ def run_import_pipeline(raw_root: Path, session_ids: Sequence[str], *, allow_tra
         models_deferred = f"waiting for {arriving} more purchased day(s) to finish downloading"
         progress.note_result("models", models_deferred)
     elif allow_training:
-        revision = _data_revision(raw_root)
+        schedule_key = _model_schedule_key(raw_root)
         try:
-            with _progress_heartbeat(progress):
-                autonomous = _run_model_step(raw_root, progress, _REPLAY_SHARE, verdicts)
+            autonomous, verdicts, revision = _run_model_step(raw_root, progress, _REPLAY_SHARE)
         except Exception as error:  # noqa: BLE001 - the replay results above are still worth reporting
             model_error = f"{type(error).__name__}: {error}"[:300]
             progress.note_result("models", f"failed: {model_error}")
-        _record_models(raw_root, revision, model_error)
-
     seconds = time.time() - started
-    for entry in entries:
-        problems = list(replay.failed.get(entry.session_id, ()))
-        if model_error:
-            problems.append(f"models: {model_error}")
-        _record_attempt(raw_root, entry.session_id, fingerprints[entry.session_id], problems)
 
     report_paths = _write_report(
         reports_root,
@@ -1094,23 +1181,44 @@ def run_import_pipeline(raw_root: Path, session_ids: Sequence[str], *, allow_tra
         seconds=seconds,
         verdicts=verdicts,
         models_deferred=models_deferred,
+        model_revision=revision,
+        reserved=reserved,
     )
     failures = sum(1 for entry in entries if replay.failed.get(entry.session_id)) + (1 if model_error else 0)
+    report_files = {p.relative_to(raw_root.parent).as_posix(): p.stat().st_size for p in report_paths}
+    if schedule_key:
+        _record_models(raw_root, revision or f"incomplete-{schedule_key}", model_error, schedule_key, report_files)
+    for entry in entries:
+        problems = list(replay.failed.get(entry.session_id, ()))
+        if model_error:
+            problems.append(f"models: {model_error}")
+        _record_attempt(raw_root, entry.session_id, fingerprints[entry.session_id], problems,
+                        replay.evidence.get(entry.session_id, {}) | report_files)
+    for sid in reserved:
+        _write_record(raw_root, sid, {"session_id": sid, "status": "reserved", "evidence": report_files})
     took = f"{int(seconds // 3600)} h {int(seconds % 3600 // 60)} min" if seconds >= 3600 else \
         f"{max(1, int(seconds // 60))} min"
     what = f"Processed {len(entries)} session(s)" if entries else "Brought the models up to date"
+    if reserved:
+        what = f"Processed {len(entries)} session(s), {len(reserved)} reserved for the final check"
     if models_deferred:
         what += f" (models {models_deferred})"
     summary = (
         f"{what} in {took}"
         + (f"; {failures} problem(s), see the report" if failures else "; self-check passed")
     )
-    progress.finish(f"{summary}. Report: {report_paths[0]}")
+    if failures:
+        progress.fail(f"{summary}. Report: {report_paths[0]}")
+    elif models_deferred:
+        progress.queued(f"{summary}. Report: {report_paths[0]}")
+    else:
+        progress.finish(f"{summary}. Report: {report_paths[0]}")
     from app.runtime.desktop_notification import notify_pipeline_finished
 
     notify_pipeline_finished(f"{summary}. Open Reports to review the evidence.")
     return {
         "sessions": len(entries),
+        "reserved_sessions": reserved,
         "built": sum(status.outcome == "built" for status in replay.builds.values()),
         "research_jobs": replay.research_jobs,
         "training_enabled": allow_training,
@@ -1120,34 +1228,41 @@ def run_import_pipeline(raw_root: Path, session_ids: Sequence[str], *, allow_tra
     }
 
 
+def _model_code_sha256() -> str:
+    """Identify the code which produces features, labels, selections and scores, including local edits."""
+    app = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    for name in ("machine_learning/feature_contract", "machine_learning/triple_barrier",
+                 "machine_learning/session_training", "machine_learning/challenger_pipeline",
+                 "machine_learning/pooled_training", "machine_learning/train",
+                 "research/causal_context", "research/replay_loader", "research/session_catalog",
+                 "research/slow_rules/prereg", "research/autonomous_proposer"):
+        digest.update(name.encode())
+        digest.update((app / (name + ".py")).read_bytes().replace(b"\r\n", b"\n"))
+    return digest.hexdigest()
+
+
+def _model_schedule_key(raw_root: Path) -> str:
+    """Detect input changes cheaply on the recording backend. Hash raw bytes only inside a worker."""
+    from app.research.session_catalog import build_catalog
+    settings = _settings_fingerprint()
+    stamps = sorted(session_fingerprint(entry, settings) for entry in build_catalog(raw_root)
+                    if entry.eligible_for_model_training)
+    return hashlib.sha256(json.dumps(stamps).encode()).hexdigest()
+
+
 def _data_revision(raw_root: Path) -> str:
+    """Identify the exact trainable inputs and behavioral settings behind the model generation."""
+    from app.machine_learning.challenger_pipeline import _hash_paths, _source_paths
     from app.research.episode_builder import BUILDER_VERSION
     from app.research.session_catalog import build_catalog
 
-    trainable = sorted(
-        entry.session_id for entry in build_catalog(raw_root)
-        if entry.eligible_for_model_training
-    )
-    digest = hashlib.sha256("\n".join(trainable).encode("utf-8")).hexdigest()[:12]
-    try:
-        git_revision = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=Path(__file__).resolve().parents[2],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        ).stdout.strip() or "unknown"
-    except (OSError, subprocess.SubprocessError):
-        git_revision = "unknown"
-    # Label semantics are part of the model input. A builder-version change
-    # must produce a fresh governed evidence generation even when raw files and
-    # the last committed Git revision are unchanged.
-    return f"{git_revision}-{BUILDER_VERSION}-data-{digest}"
-
-
-# A result over fewer trades than this is not evidence of anything.
-MEANINGFUL_TRADES = 100
+    inputs = {entry.session_id: _hash_paths(_source_paths(entry.manifest_path.parent, entry.manifest_path),
+                                            base=raw_root, remember=True)
+              for entry in build_catalog(raw_root) if entry.eligible_for_model_training}
+    core = {"inputs": inputs, "settings": _settings_fingerprint()}
+    digest = hashlib.sha256(json.dumps(core, sort_keys=True).encode()).hexdigest()
+    return f"{BUILDER_VERSION}-data-{digest}"
 
 
 def _scoreboard_lines(scoreboard: Sequence[dict[str, object]], verdicts: Sequence[str]) -> list[str]:
@@ -1157,21 +1272,24 @@ def _scoreboard_lines(scoreboard: Sequence[dict[str, object]], verdicts: Sequenc
     for row in scoreboard:
         lines.append(f"| {row['grid']} | {row['variant']} | {row['sessions']} | {row['trades']} | {row['wins']} | "
                      f"{Decimal(str(row['net_usd_per_contract'])):.2f} | {Decimal(str(row['total_r'])):.2f} |")
-    profitable = [row for row in scoreboard if Decimal(str(row["net_usd_per_contract"])) > 0]
-    trusted = [row for row in profitable if int(row["trades"]) >= MEANINGFUL_TRADES]  # type: ignore[call-overload]
-    if trusted:
-        sentence = "Profitable after costs over enough trades: " + ", ".join(
-            f"{row['variant']} ({row['trades']} trades)" for row in trusted) + "."
-    elif profitable:
-        sentence = (f"Some variants are ahead after costs, but on fewer than {MEANINGFUL_TRADES} trades each - "
-                    "not enough to trust yet.")
-    else:
-        sentence = "No variant is profitable after costs yet."
-    lines += ["", f"Verdict: {sentence}"]
+    lines += ["", "## One-position comparison", "",
+              "Each variant has one MNQ contract on the sessions available for every variant. "
+              "Drawdown uses closed trades. Stress adds two ticks ($1) per round trip.", "",
+              "| Variant | Shared sessions | Traded days | Trades | Net $ | Drawdown $ | Stressed net $ |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in scoreboard:
+        account = row.get("account")
+        shared = len(row.get("common_sessions", []))
+        if isinstance(account, dict):
+            lines.append(f"| {row['variant']} | {shared} | {account['traded_days']} | {account['trades']} | "
+                         f"{account['net_usd']} | {account['max_closed_drawdown_usd']} | {account['net_usd_extra_two_ticks']} |")
+        else:
+            lines.append(f"| {row['variant']} | {shared} | unavailable | | | | |")
     if verdicts:
         beat = [line for line in verdicts if ": beats" in line]
         lines += ["", "## Models (current data and code)", ""] + [f"- {line}" for line in verdicts]
-        lines += ["", f"Verdict: {len(beat)} of {len(verdicts)} model(s) beat taking every trade after costs."]
+        evaluated = sum(": beats " in line or ": does not beat " in line for line in verdicts)
+        lines += ["", f"{len(beat)} of {evaluated} evaluated model(s) beat the one-position baseline after costs."]
     return lines
 
 
@@ -1186,8 +1304,11 @@ def _write_report(
     seconds: float,
     verdicts: Sequence[str] = (),
     models_deferred: str = "",
+    model_revision: str = "",
+    reserved: Sequence[str] = (),
 ) -> tuple[Path, Path]:
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    from app.research.model_evidence import records
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     folder = reports_root / "import_pipeline" / stamp
     folder.mkdir(parents=True, exist_ok=True)
     research = replay.research
@@ -1199,6 +1320,10 @@ def _write_report(
         "jobs_completed": replay.research_completed,
     }
     session_ids = [entry.session_id for entry in entries]
+    attempts = records(reports_root.parent / "models", model_revision) if model_revision else []
+    if not verdicts and attempts:
+        verdicts = [f"{a['model_kind'].replace('_', ' ')}, {a['target_ticks']:g}-tick target / "
+                    f"{a['stop_ticks']:g}-tick stop — {a['validation_state']} (saved evaluation)" for a in attempts]
     payload = {
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "provenance": "REAL_REPLAY",
@@ -1208,16 +1333,20 @@ def _write_report(
         "workers": replay.workers,
         "duration_seconds": round(seconds, 1),
         "session_ids": session_ids,
+        "reserved_session_ids": list(reserved),
         "builds": [asdict(replay.builds[sid]) for sid in session_ids if sid in replay.builds],
         "training_rows": [asdict(status) for _sid, status in sorted(replay.rows.items())],
         "research": research_counts,
         "problems": {sid: list(problems) for sid, problems in sorted(replay.failed.items())},
+        "artifacts_bytes": replay.evidence,
         "offline_training_requested": allow_training,
         "autonomous_cycle": autonomous,
         "model_error": model_error,
         "self_check": {"sessions_checked": replay.checked, "problems": sum(len(v) for v in replay.failed.values())},
         "scoreboard": replay.scoreboard,
         "model_verdicts": list(verdicts),
+        "model_revision": model_revision,
+        "model_attempts": attempts,
         "models_deferred": models_deferred,
         "live_trading_enabled": False,
     }
@@ -1251,6 +1380,7 @@ def _write_report(
             + (f"; training rows {rows.outcome}" if rows is not None else "")
             + (f"; PROBLEM: {'; '.join(problems)}" if problems else "")
         )
+    lines.extend(f"- {sid}: reserved for the final independent check" for sid in reserved)
     if model_error:
         lines += ["", f"Model training did not finish: {model_error}"]
     if models_deferred:

@@ -306,10 +306,13 @@ def _iter_batches(
     batch_rows: int,
 ) -> Iterator[_Batch]:
     """Yield one stream a batch at a time, in file order; never an empty batch."""
+    from app.runtime.offline_supervisor import work_advanced
+
     for path in paths:
         parquet = pq.ParquetFile(path)
         for batch in parquet.iter_batches(batch_size=batch_rows):
             if batch.num_rows:
+                work_advanced()
                 yield _batch_events(batch, timestamp_key, kind)
 
 

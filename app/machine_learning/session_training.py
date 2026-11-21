@@ -22,6 +22,7 @@ any other session, and no profitability is asserted anywhere.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -34,9 +35,11 @@ from app.machine_learning.feature_contract import (
     FeatureVector,
     feature_contract_sha256,
 )
-from app.machine_learning.triple_barrier import barrier_prices, resolve_barrier
+from app.machine_learning.triple_barrier import barrier_prices, resolve_barrier_detail
 from app.market.state import MarketState
-from app.research.replay_loader import stream_session_events
+from app.research.causal_context import trading_day_for_timestamp
+from app.research.replay_loader import stream_session_events_with_stats
+from app.research.session_catalog import RESERVED_RESEARCH_DAYS, classify_manifest, reserved_session_id
 from app.strategy.order_flow import _reference_price
 
 _NS_PER_SECOND = 1_000_000_000
@@ -91,6 +94,28 @@ class SessionDatasetSummary:
     dropped_invalid_features: int = 0
     trainable: bool = False
     note: str = ""
+
+
+def row_uses_reserved_history(row: dict[str, object]) -> bool:
+    """Check the source and the entire label interval before using a stored training row."""
+    if (reserved_session_id(str(row.get("source_session_id", "")))
+            or reserved_session_id(str(row.get("session_id", "")))
+            or str(row.get("trading_day", "")) in RESERVED_RESEARCH_DAYS):
+        return True
+    entry = row.get("timestamp_ns")
+    if entry is None:
+        return False
+    first_day = trading_day_for_timestamp(int(str(entry)))
+    if first_day in RESERVED_RESEARCH_DAYS:
+        return True
+    exit_clock = row.get("label_resolved_timestamp_ns")
+    if exit_clock is None:
+        return False
+    try:
+        last_day = trading_day_for_timestamp(int(str(exit_clock)))
+    except ValueError as error:
+        raise ValueError("dataset label_resolved_timestamp_ns must be an integer") from error
+    return any(first_day <= day <= last_day for day in RESERVED_RESEARCH_DAYS)
 
 
 def build_session_training_rows(
@@ -156,13 +181,24 @@ class _LabelRun:
         survivors: list[_Pending] = []
         rows, summary = self.rows, self.summary
         for pending in self.pendings:
-            label = _resolve(pending, price, timestamp_ns)
-            if label is None:
+            outcome = resolve_barrier_detail(
+                pending.direction, target=pending.target, stop=pending.stop, price=price,
+                timestamp_ns=timestamp_ns, deadline_ns=pending.deadline_ns)
+            if outcome is None:
                 survivors.append(pending)
                 continue
+            label, reason = outcome
+            # Limit exits fill at the target. Market stops and timed exits take the first
+            # observed resolving price, including adverse gaps. Costs are applied at scoring.
+            exit_price = pending.target if reason == "target" else price
+            signed_move = (exit_price - pending.entry) if pending.direction == "long" else (pending.entry - exit_price)
             row = dict(pending.features)
             row["label"] = label
             row["label_resolved_timestamp_ns"] = timestamp_ns
+            row["exit_reason"] = reason
+            row["entry_reference"] = str(pending.entry)
+            row["exit_reference"] = str(exit_price)
+            row["gross_ticks"] = str(signed_move / self.cfg.tick_size)
             rows.append(row)
             summary.wins += label
             summary.losses += 1 - label
@@ -209,6 +245,8 @@ class _LabelRun:
 
     def finish(self) -> tuple[list[dict[str, object]], SessionDatasetSummary]:
         rows, summary = self.rows, self.summary
+        if any(row_uses_reserved_history(row) for row in rows):
+            return [], SessionDatasetSummary(session_id=summary.session_id, note="reserved trading day")
         summary.dropped_incomplete = len(self.pendings)  # horizon never completed - dropped, never guessed
         summary.rows = len(rows)
         labels = {int(row["label"]) for row in rows}  # type: ignore[call-overload]
@@ -288,10 +326,18 @@ def _replay_label_runs(
     level_tracker: object | None,
     progress: Callable[[int], None] | None,
 ) -> list[tuple[list[dict[str, object]], SessionDatasetSummary]]:
+    reserved = reserved_session_id(session_dir.name)
+    manifest_path = session_dir / "session_manifest.json"
+    if not reserved and manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        reserved = classify_manifest(manifest, manifest_path).reserved_for_research
+    if reserved:
+        return [([], SessionDatasetSummary(session_id=session_dir.name, note="reserved trading day")) for _ in configs]
     labeling = LabelReplay(session_dir.name, configs, level_tracker=level_tracker)
     state = MarketState()
     replayed = 0
-    for event in stream_session_events(session_dir):
+    events, stats = stream_session_events_with_stats(session_dir)
+    for event in events:
         replayed += 1
         if progress is not None and replayed % _PROGRESS_EVERY == 0:
             progress(replayed)
@@ -303,7 +349,9 @@ def _replay_label_runs(
 
     if progress is not None:
         progress(replayed)
-    return labeling.finish()
+    return labeling.finish() if stats.continuity_ok and not stats.ordering_ambiguous else [
+        ([], SessionDatasetSummary(session_id=session_dir.name, note="excluded by replay continuity or ordering"))
+        for _ in configs]
 
 
 def train_session_model(
@@ -319,8 +367,6 @@ def train_session_model(
     the session yields >=2 rows with both label classes, the dataset plus the
     versioned per-session model artifacts. Returns (summary, report).
     """
-    import json
-
     cfg = config or SessionTrainingConfig()
     rows, summary = build_session_training_rows(session_dir, config=cfg)
     session_out = Path(output_root) / summary.session_id
@@ -441,15 +487,6 @@ def _barriers(entry: Decimal, direction: str, cfg: SessionTrainingConfig) -> tup
     return barrier_prices(
         entry, direction,
         target_ticks=cfg.target_ticks, stop_ticks=cfg.stop_ticks, tick_size=cfg.tick_size,
-    )
-
-
-def _resolve(pending: _Pending, price: Decimal, ts_ns: int) -> int | None:
-    """1 if target-before-stop, 0 if stop-first or horizon expired, None if open."""
-    return resolve_barrier(
-        pending.direction,
-        target=pending.target, stop=pending.stop, price=price,
-        timestamp_ns=ts_ns, deadline_ns=pending.deadline_ns,
     )
 
 

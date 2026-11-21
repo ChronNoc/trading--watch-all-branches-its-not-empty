@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -45,7 +45,7 @@ def _oscillating_session(raw_root: Path) -> Path:
         rec.record({"timestamp_ns": ts + 1, "price": f"{price:.2f}", "size": "2",
                     "aggressor_side": "buy" if i % 2 else "sell", "instrument": "MNQ",
                     "sequence_id": seq})
-    rec.finalize(clean_shutdown=True)
+    rec.finalize(clean_shutdown=True, ended_at_utc=rec.session_start_utc + timedelta(minutes=15))
     return next(raw_root.rglob("session_manifest.json")).parent
 
 
@@ -104,7 +104,7 @@ def test_incomplete_horizons_are_dropped_not_guessed(tmp_path: Path) -> None:
                     "previous_size": "0", "new_size": "10"})
         rec.record({"timestamp_ns": ts + 1, "price": f"{price:.2f}", "size": "2",
                     "aggressor_side": "buy", "instrument": "MNQ", "sequence_id": i + 1})
-    rec.finalize(clean_shutdown=True)
+    rec.finalize(clean_shutdown=True, ended_at_utc=rec.session_start_utc + timedelta(minutes=15))
     session = next(raw.rglob("session_manifest.json")).parent
 
     cfg = SessionTrainingConfig(target_ticks=Decimal("6"), stop_ticks=Decimal("6"),
@@ -134,7 +134,7 @@ def test_rows_with_missing_two_sided_book_are_dropped_not_zero_filled(tmp_path: 
             "timestamp_ns": ts + 1, "price": str(price), "size": "1",
             "aggressor_side": "buy", "instrument": "MNQ", "sequence_id": i + 1,
         })
-    rec.finalize(clean_shutdown=True)
+    rec.finalize(clean_shutdown=True, ended_at_utc=rec.session_start_utc + timedelta(minutes=15))
     session = next(raw.rglob("session_manifest.json")).parent
     cfg = SessionTrainingConfig(
         target_ticks=Decimal("2"), stop_ticks=Decimal("2"),
@@ -232,7 +232,7 @@ def test_unlabelable_session_reports_honestly_without_models(tmp_path: Path) -> 
                     "previous_size": "0", "new_size": "10"})
         rec.record({"timestamp_ns": ts + 1, "price": "29500.00", "size": "1",
                     "aggressor_side": "buy", "instrument": "MNQ", "sequence_id": i + 1})
-    rec.finalize(clean_shutdown=True)
+    rec.finalize(clean_shutdown=True, ended_at_utc=rec.session_start_utc + timedelta(minutes=15))
     session = next(raw.rglob("session_manifest.json")).parent
 
     out = tmp_path / "models"

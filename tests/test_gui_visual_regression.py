@@ -66,9 +66,12 @@ def _lab_reads_no_recordings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     be recorded. With no recordings the note is never drawn, so the baseline is
     deterministic. The auto price itself is covered in tests/test_lab_auto_price.py.
     """
-    from app.gui import bidirectional_lab_screen
+    from app.gui import bidirectional_lab_screen, screens
 
     monkeypatch.setattr(bidirectional_lab_screen, "_RAW_ROOT", tmp_path / "no_recordings")
+    # A synchronous fixture capture renders the supplied state. A live disk read racing
+    # the first paint would replace it with machine-specific reports or model attempts.
+    monkeypatch.setattr(screens._AutonomousReader, "request", lambda self: None)
 
 
 def test_gui_baseline_inventory_is_exact() -> None:

@@ -314,10 +314,11 @@ def test_the_front_contract_rolls_eight_days_before_the_third_friday() -> None:
     assert front_contract_code(date(2026, 12, 31)) == 202703
 
 
-def test_a_live_contract_name_and_a_continuous_label_name_the_same_month() -> None:
+def test_a_continuous_label_does_not_prove_an_expiry() -> None:
     from app.research.slow_rules.bars import contract_code
 
     day = date(2026, 11, 17)
-    assert contract_code("MNQZ6", day) == contract_code("MNQ.v.0", day) == contract_code("NQZ6.CME@BMD", day) == 202612
+    assert contract_code("MNQ.v.0", day) < 0
+    assert contract_code("MNQZ6", day) == contract_code("NQZ6.CME@BMD", day) == 202612
     assert contract_code("MNQH7", day) == 202703
     assert contract_code("NQH0", date(2029, 12, 20)) == 203003

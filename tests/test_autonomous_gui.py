@@ -60,6 +60,16 @@ def test_reports_are_categorised_dated_and_provenance_tagged(tmp_path: Path) -> 
     assert provenance["paper"] == "SYNTHETIC"
 
 
+def test_reports_screen_excludes_existing_reserved_day_reports(tmp_path: Path) -> None:
+    reports = tmp_path / "reports"
+    for folder in ("daily_learning/2026-11-04", "archived/session_20261105T143000Z", "daily_learning/2026-11-03"):
+        directory = reports / folder
+        directory.mkdir(parents=True)
+        (directory / "daily_learning.md").write_text("Coverage", encoding="utf-8")
+    snap = read_autonomous_snapshot(tmp_path / "autonomous", reports)
+    assert [report.covered for report in snap.reports] == ["2026-11-03"]
+
+
 # -- screens (need a QApplication via pytest-qt's qapp) --------------------------------
 
 

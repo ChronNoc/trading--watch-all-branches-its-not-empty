@@ -13,8 +13,10 @@ runs the test by itself.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import time as _time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -25,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from app.importers.databento_api import DatabentoError, DatabentoUnreachable, HistoricalClient, RangeRequest
+from app.importers.databento_purchase import recover_submission, submission_lock, submit_once
 from app.importers.databento_download import (
     ProgressSink,
     _emit,
@@ -39,6 +42,8 @@ from app.importers.databento_download import (
 )
 from app.research.slow_rules import prereg
 from app.research.slow_rules.bars import DAY_NS, MINUTE_NS, MinuteBars, read_store, write_store
+from app.research.slow_rules.calendar import expected_minutes
+from app.runtime.heavy_work import heavy_work
 
 SCHEMA = "ohlcv-1m"
 LEDGER_FILE = "bars_ledger.json"
@@ -69,6 +74,7 @@ class BarsPlan:
     runs: tuple[BarsRun, ...]
     last_day: date
     up_to_date: tuple[str, ...]          # symbols whose stored bars already reach ``last_day``
+    partial: tuple[str, ...] = ()        # local fragments without a recorded entitlement
 
     @property
     def total_cost(self) -> Decimal:
@@ -101,11 +107,23 @@ def _ledger_path(out_root: Path) -> Path:
 
 
 def read_bars_ledger(out_root: Path) -> list[dict[str, object]]:
+    """Read the purchase ledger, refusing to re-price data when its ownership is uncertain."""
     try:
         value = json.loads(_ledger_path(out_root).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return []
-    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+    except (OSError, ValueError) as error:
+        raise DatabentoError("The bars purchase ledger cannot be read. Restore it before buying again.") from error
+    try:
+        if not isinstance(value, list) or not all(
+            isinstance(entry, dict) and isinstance(entry["job"], str) and re.fullmatch(r"[A-Za-z0-9_-]+", entry["job"])
+            and entry["symbol"] in prereg.SYMBOLS.values() and isinstance(entry["imported"], bool)
+            and date.fromisoformat(entry["start"]) < date.fromisoformat(entry["end"]) for entry in value
+        ):
+            raise ValueError("invalid entry")
+    except (KeyError, TypeError, ValueError) as error:
+        raise DatabentoError("The bars purchase ledger is invalid. Restore it before buying again.") from error
+    return value
 
 
 def _write_bars_ledger(out_root: Path, entries: Sequence[dict[str, object]]) -> None:
@@ -124,36 +142,121 @@ def stored_last_day(bar_root: Path, symbol: str) -> date | None:
     return date(1970, 1, 1) + timedelta(days=int(bars.ts_ns[-1] // DAY_NS))
 
 
+def _record_bars_purchase(out_root: Path, data: dict[str, str], job: str) -> None:
+    ledger = read_bars_ledger(out_root)
+    if any(entry["job"] == job for entry in ledger):
+        return
+    ledger.append({"symbol": data["symbol"], "start": data["start"], "end": data["end"],
+                   "job": job, "paid_utc": datetime.now(UTC).isoformat(), "cost": data["cost"], "imported": False})
+    _write_bars_ledger(out_root, ledger)
+
+
+def _expected(start: date, end: date) -> list[date]:
+    return [day for i in range((end - start).days) if expected_minutes(day := start + timedelta(days=i)) > 0]
+
+
+def _covered_dates(ts_ns: np.ndarray) -> set[date]:
+    """Identify complete RTH days from unique minute starts, respecting the scheduled early close."""
+    from app.research.slow_rules.bars import NEW_YORK
+    from datetime import time
+
+    covered: set[date] = set()
+    for offset in np.unique(ts_ns // DAY_NS):
+        day = date(1970, 1, 1) + timedelta(days=int(offset))
+        count = expected_minutes(day)
+        if count:
+            first = int(datetime.combine(day, time(9, 30), NEW_YORK).timestamp()) * 1_000_000_000
+            lo, hi = np.searchsorted(ts_ns, [first, first + count * MINUTE_NS])
+            if hi - lo == count:
+                covered.add(day)
+    return covered
+
+
+def _bar_ranges(out_root: Path, last: date) -> tuple[list[BarsRun], list[str], list[str]]:
+    import pyarrow.parquet as pq
+
+    ledger = read_bars_ledger(out_root)
+    end = last + timedelta(days=1)
+    runs: list[BarsRun] = []
+    up_to_date: list[str] = []
+    partial: list[str] = []
+    for symbol in prereg.SYMBOLS.values():
+        destination = store_path(bar_root_for(out_root), symbol)
+        if not destination.is_file() and not any(entry["symbol"] == symbol for entry in ledger):
+            if any(expected_minutes(prereg.DATA_START + timedelta(days=i))
+                   for i in range((end - prereg.DATA_START).days)):
+                runs.append(BarsRun(symbol, prereg.DATA_START, end, Decimal("0")))
+            else:
+                up_to_date.append(symbol)
+            continue
+        expected = _expected(prereg.DATA_START, end)
+        present: set[date] = set()
+        recorded_dates: set[date] = set()
+        if destination.is_file():
+            timestamps = pq.read_table(destination, columns=["ts_ns"], use_threads=False).column(0).to_numpy()
+            present = _covered_dates(timestamps)
+            recorded_dates = {date(1970, 1, 1) + timedelta(days=int(offset)) for offset in np.unique(timestamps // DAY_NS)}
+        missing = set(expected) - present
+        # An interrupted paid delivery always resumes by ID, even if the store was published
+        # just before the crash. Legacy "imported" jobs remain reusable for interior holes.
+        for entry in ledger:
+            if entry["symbol"] != symbol:
+                continue
+            start_paid = date.fromisoformat(str(entry["start"]))
+            end_paid = date.fromisoformat(str(entry["end"]))
+            covered = {d for d in missing if start_paid <= d < end_paid}
+            if covered or not entry.get("imported"):
+                runs.append(BarsRun(symbol, start_paid, end_paid, Decimal("0"), str(entry["job"])))
+                missing -= covered
+        unknown = missing & recorded_dates
+        if unknown:
+            partial.append(f"{symbol} has {len(unknown)} partial local session(s), beginning {min(unknown)}. "
+                           "Recover the original files for these dates; they are excluded from this purchase.")
+            missing -= unknown
+        if not missing:
+            if not unknown and not any(run.symbol == symbol for run in runs):
+                up_to_date.append(symbol)
+            continue
+        # Bridge closed exchange dates, while excluding every session already in the store.
+        first: date | None = None
+        for day in expected:
+            if day in missing:
+                if first is None:
+                    first = prereg.DATA_START if day == expected[0] else day
+            elif first is not None:
+                runs.append(BarsRun(symbol, first, previous + timedelta(days=1), Decimal("0")))
+                first = None
+            previous = day
+        if first is not None:
+            runs.append(BarsRun(symbol, first, end, Decimal("0")))
+    return runs, up_to_date, partial
+
+
 def plan_bars(
     client: HistoricalClient, out_root: Path, *, now: datetime | None = None,
     progress: ProgressSink | None = None, cancel: Callable[[], bool] | None = None,
 ) -> BarsPlan:
     """What the missing NQ and ES bars would cost. Buys nothing."""
     last = latest_available_day(now)
-    bar_root = bar_root_for(out_root)
-    paid = {(str(entry.get("symbol")), str(entry.get("start")), str(entry.get("end"))): str(entry.get("job"))
-            for entry in read_bars_ledger(out_root) if entry.get("job") and not entry.get("imported")}
+    folder = download_folder(out_root)
+    intent = folder / "bars_submission.json"
+    if intent.is_file():
+        with submission_lock(folder):
+            recover_submission(intent, client, lambda data, job: _record_bars_purchase(out_root, data, job))
+    with heavy_work(out_root, cancelled=cancel) as acquired:
+        if not acquired:
+            raise DatabentoError("Price check stopped.")
+        missing, up_to_date, partial = _bar_ranges(out_root, last)
     runs: list[BarsRun] = []
-    up_to_date: list[str] = []
-    for symbol in prereg.SYMBOLS.values():
+    for run in missing:
         _stop_pricing(cancel)
-        reached = stored_last_day(bar_root, symbol)
-        start = prereg.DATA_START if reached is None else reached + timedelta(days=1)
-        if start > last:
-            up_to_date.append(symbol)
+        if run.job is not None:
+            runs.append(run)
             continue
-        end = last + timedelta(days=1)
-        earlier = next((job for (paid_symbol, paid_start, _), job in paid.items()
-                        if paid_symbol == symbol and paid_start == start.isoformat()), None)
-        if earlier is not None:
-            paid_end = next(date.fromisoformat(key[2]) for key, job in paid.items() if job == earlier)
-            runs.append(BarsRun(symbol, start, paid_end, Decimal("0"), earlier))
-            continue
-        run = BarsRun(symbol, start, end, Decimal("0"))
-        _emit(progress, "pricing", f"Asking Databento the price of {run.label}", len(runs), 2)
+        _emit(progress, "pricing", f"Asking Databento the price of {run.label}", len(runs), len(missing))
         cost = client.get_cost(run.request)
-        runs.append(BarsRun(symbol, start, end, cost))
-    return BarsPlan(tuple(runs), last, tuple(up_to_date))
+        runs.append(BarsRun(run.symbol, run.start, run.end, cost))
+    return BarsPlan(tuple(runs), last, tuple(up_to_date), tuple(partial))
 
 
 def buy_bars(
@@ -168,6 +271,25 @@ def buy_bars(
     """
     if plan.nothing_to_do:
         return []
+    with submission_lock(download_folder(out_root)):
+        recover_submission(download_folder(out_root) / "bars_submission.json", client,
+                           lambda data, job: _record_bars_purchase(out_root, data, job))
+        with heavy_work(out_root, cancelled=cancel) as acquired:
+            if not acquired:
+                raise DatabentoError("Purchase stopped before buying.")
+            current, _, partial = _bar_ranges(out_root, plan.last_day)
+        quoted = [(run.symbol, run.start, run.end, run.job) for run in plan.runs]
+        if quoted != [(run.symbol, run.start, run.end, run.job) for run in current] or plan.partial != tuple(partial):
+            raise DatabentoError("The stored bars or paid jobs changed after the quote. Check the price again.")
+        return _buy_bars(client, plan, out_root, confirmed_cost=confirmed_cost, progress=progress, cancel=cancel,
+                         sleep=sleep, poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds)
+
+
+def _buy_bars(
+    client: HistoricalClient, plan: BarsPlan, out_root: Path, *, confirmed_cost: Decimal,
+    progress: ProgressSink | None, cancel: Callable[[], bool] | None,
+    sleep: Callable[[float], None], poll_seconds: float, max_wait_seconds: float,
+) -> list[str]:
     to_buy = plan.to_buy
     if to_buy:
         _emit(progress, "pricing", "Checking the price once more before buying", 0, len(to_buy))
@@ -178,20 +300,18 @@ def buy_bars(
         if price > limit:
             raise DatabentoError(
                 f"The price went up from ${limit:.2f} to ${price:.2f}. Nothing was bought; check the price again.")
-    ledger = read_bars_ledger(out_root)
     waiting: list[tuple[_Purchase, BarsRun]] = [(_Purchase(run.label, str(run.job)), run) for run in plan.paid]
     for run in to_buy:
         _stop_if(cancel, before_buying=True)
-        since = datetime.now(UTC) - timedelta(minutes=5)
         _emit(progress, "submitting", f"Buying {run.label}", len(waiting), len(plan.runs))
-        try:
-            job = client.submit_job(run.request)
-        except DatabentoUnreachable:
-            job = _lost_purchase(client, run.request, run.label, since, sleep=sleep, progress=progress)
-        ledger.append({"symbol": run.symbol, "start": run.start.isoformat(), "end": run.end.isoformat(),
-                       "job": job, "paid_utc": datetime.now(UTC).isoformat(), "cost": str(run.cost),
-                       "imported": False})
-        _write_bars_ledger(out_root, ledger)
+        def submit(since: datetime) -> str:
+            try:
+                return client.submit_job(run.request)
+            except DatabentoUnreachable:
+                return _lost_purchase(client, run.request, run.label, since, sleep=sleep, progress=progress)
+
+        job = submit_once(download_folder(out_root) / "bars_submission.json", run.request, str(run.cost), submit,
+                          lambda data, job: _record_bars_purchase(out_root, data, job))
         waiting.append((_Purchase(run.label, job), run))
     by_job = {purchase.job: run for purchase, run in waiting}
     folder = download_folder(out_root) / "bars"
@@ -206,16 +326,35 @@ def buy_bars(
     del files
     lines: list[str] = []
     bar_root = bar_root_for(out_root)
-    for job, paths in downloaded.items():
-        run = by_job.get(job)
-        if run is None or not paths:
+    ledger = read_bars_ledger(out_root)
+    for job, run in by_job.items():
+        paths = downloaded.get(job, [])
+        if not paths:
+            if not stalled and not failed:
+                failed.append(f"{job} delivered no bar files for {run.label}.")
             continue
         _emit(progress, "downloading", f"Importing {run.label}", 0, 0)
-        lines += import_bar_files(paths, bar_root, symbol=run.symbol)
-        for entry in ledger:
-            if entry.get("job") == job:
-                entry["imported"] = True
-        _write_bars_ledger(out_root, ledger)
+        with heavy_work(out_root, cancelled=cancel) as acquired:
+            if not acquired:
+                raise DatabentoError(f"Stopped before validating paid job {job}. Its downloaded files are kept.")
+            try:
+                batches = _validated_bar_files(paths, run)
+                evidence = []
+                for path in paths:
+                    with path.open("rb") as stream:
+                        evidence.append({"name": path.name, "size": path.stat().st_size,
+                                         "sha256": hashlib.file_digest(stream, "sha256").hexdigest()})
+                lines.append(_publish(run.symbol, batches, bar_root))
+            except (ValueError, OSError, DatabentoError) as error:
+                failed.append(f"{job} could not be validated: {error}. Its staged files are kept.")
+                continue
+            for entry in ledger:
+                if entry.get("job") == job:
+                    entry.update({"imported": True, "coverage_version": 1, "schema": SCHEMA,
+                                  "study_last_full_day": str(plan.last_day),
+                                  "coverage_start": str(run.start), "coverage_end_exclusive": str(run.end),
+                                  "coverage_days": len(_expected(run.start, run.end)), "files": evidence})
+            _write_bars_ledger(out_root, ledger)
         for path in paths:
             path.unlink(missing_ok=True)
     if stalled or failed:
@@ -232,7 +371,7 @@ def _symbol_for(raw: str) -> str | None:
     """NQ.v.0 / ES.v.0 from a symbol column value (the continuous name, or a contract like NQZ5)."""
     text = raw.strip().upper()
     for name, symbol in prereg.SYMBOLS.items():
-        if text == symbol.upper() or (text.startswith(name) and not text.startswith("M")):
+        if text == symbol.upper() or re.fullmatch(rf"{re.escape(name)}[FGHJKMNQUVXZ][0-9]{{1,4}}", text):
             return symbol
     return None
 
@@ -243,10 +382,13 @@ def read_bar_file(path: Path) -> tuple[MinuteBars, set[str]]:
     import pyarrow.compute as pc
     import pyarrow.csv as pacsv
 
-    stream = pa.input_stream(str(path), compression="detect")
-    table = pacsv.read_csv(stream, convert_options=pacsv.ConvertOptions(
-        include_columns=["ts_event", "instrument_id", "open", "high", "low", "close", "volume", "symbol"],
-        include_missing_columns=True, strings_can_be_null=True))
+    with pa.input_stream(str(path), compression="detect") as stream:
+        table = pacsv.read_csv(stream, read_options=pacsv.ReadOptions(use_threads=False),
+                               convert_options=pacsv.ConvertOptions(
+            include_columns=["ts_event", "instrument_id", "open", "high", "low", "close", "volume", "symbol"],
+            strings_can_be_null=True))
+    if not table.num_rows or any(column.null_count for column in table.columns):
+        raise DatabentoError(f"{path.name}: empty bars or missing values.")
     ts_column = table.column("ts_event")
     if pa.types.is_timestamp(ts_column.type):
         ts = pc.cast(ts_column, pa.timestamp("ns", tz="UTC")).cast(pa.int64()).to_numpy()
@@ -255,7 +397,11 @@ def read_bar_file(path: Path) -> tuple[MinuteBars, set[str]]:
                      pa.int64()).to_numpy(zero_copy_only=False)
     else:
         ts = ts_column.to_numpy()
-    ts = np.asarray(ts, np.int64) // MINUTE_NS * MINUTE_NS      # a bar is labelled by its minute
+    if not np.isfinite(ts).all():
+        raise DatabentoError(f"{path.name}: invalid timestamps.")
+    ts = np.asarray(ts, np.int64)
+    if np.any(ts <= 0) or np.any(ts % MINUTE_NS) or np.unique(ts).size != ts.size:
+        raise DatabentoError(f"{path.name}: invalid or duplicated minute timestamps.")
     prices = []
     for name in ("open", "high", "low", "close"):
         column = table.column(name)
@@ -263,29 +409,66 @@ def read_bar_file(path: Path) -> tuple[MinuteBars, set[str]]:
         prices.append(values * _PRICE_SCALE if pa.types.is_integer(column.type) else values)
     volume = np.asarray(table.column("volume").to_numpy(zero_copy_only=False), np.float64)
     inst = np.asarray(table.column("instrument_id").to_numpy(zero_copy_only=False), np.int64)
-    symbols = {str(value) for value in table.column("symbol").to_pylist() if value} \
-        if table.column("symbol").null_count < table.num_rows else set()
+    if not all(np.isfinite(col).all() for col in (*prices, volume)) or np.any(inst <= 0) or np.any(volume < 0):
+        raise DatabentoError(f"{path.name}: invalid instrument, volume or prices.")
+    open_, high, low, close = prices
+    if np.any(low <= 0) or np.any(high < np.maximum(open_, close)) or np.any(low > np.minimum(open_, close)):
+        raise DatabentoError(f"{path.name}: inconsistent OHLC prices.")
+    symbols = set(table.column("symbol").unique().to_pylist())
     return MinuteBars.of(ts, *prices, volume, inst), symbols
 
 
+def _validated_bar_files(paths: Sequence[Path], run: BarsRun) -> list[MinuteBars]:
+    batches: list[MinuteBars] = []
+    epoch = date(1970, 1, 1)
+    start = (run.start - epoch).days * DAY_NS
+    end = (run.end - epoch).days * DAY_NS
+    for path in paths:
+        bars, names = read_bar_file(path)
+        if {_symbol_for(name) for name in names} != {run.symbol}:
+            raise DatabentoError(f"{path.name}: expected only {run.symbol}; received {sorted(names)[:5]}.")
+        if bars.ts_ns[0] < start or bars.ts_ns[-1] >= end:
+            raise DatabentoError(f"{path.name}: bars outside the paid date range.")
+        batches.append(bars)
+    timestamps = np.concatenate([batch.ts_ns for batch in batches])
+    unique = np.unique(timestamps)
+    if unique.size != timestamps.size:
+        raise DatabentoError("Delivery files overlap at one or more minutes.")
+    missing = sorted(set(_expected(run.start, run.end)) - _covered_dates(unique))
+    if missing:
+        raise DatabentoError(f"{len(missing)} missing or incomplete scheduled sessions, beginning {missing[0]}")
+    return batches
+
+
+def _publish(symbol: str, batches: Sequence[MinuteBars], bar_root: Path) -> str:
+    destination = store_path(bar_root, symbol)
+    before = read_store(destination)
+    merged = MinuteBars.of(*(np.concatenate(parts) for parts in zip(before.columns(), *(b.columns() for b in batches))))
+    write_store(destination, merged)
+    first = datetime.fromtimestamp(int(merged.ts_ns[0]) / 1e9, tz=UTC).date()
+    last = datetime.fromtimestamp(int(merged.ts_ns[-1]) / 1e9, tz=UTC).date()
+    return (f"{symbol}: {len(merged) - len(before):,} new bars; the store now runs {first} to {last} "
+            f"({len(merged):,} bars).")
+
+
 def import_bar_files(paths: Iterable[Path], bar_root: Path, *, symbol: str | None = None) -> list[str]:
-    """Add bar files to the store of their symbol (``symbol``, or read from the file)."""
-    grouped: dict[str, MinuteBars] = {}
+    """Add files containing one recognized product apiece to their atomic stores."""
+    raw_root = (bar_root.parent.parent if bar_root.name == "ohlcv-1m" else bar_root.parent) / "raw"
+    with heavy_work(raw_root):
+        return _import_bar_files(paths, bar_root, symbol)
+
+
+def _import_bar_files(paths: Iterable[Path], bar_root: Path, symbol: str | None) -> list[str]:
+    grouped: dict[str, list[MinuteBars]] = {}
     lines: list[str] = []
     for path in sorted(Path(item) for item in paths):
         bars, named = read_bar_file(path)
-        target = symbol or next((found for found in (_symbol_for(item) for item in named) if found), None)
-        if target is None:
-            lines.append(f"{path.name}: not imported (it names no NQ or ES symbol: {sorted(named)[:3]})")
+        targets = {_symbol_for(name) for name in named}
+        target = next(iter(targets)) if len(targets) == 1 else None
+        if not target or (symbol and target != symbol):
+            lines.append(f"{path.name}: not imported (ambiguous or unexpected product: {sorted(named)[:3]})")
             continue
-        grouped[target] = grouped.get(target, MinuteBars.empty()).merged(bars)
-    for target, bars in grouped.items():
-        destination = store_path(bar_root, target)
-        before = read_store(destination)
-        merged = before.merged(bars)
-        write_store(destination, merged)
-        first = datetime.fromtimestamp(int(merged.ts_ns[0]) / 1e9, tz=UTC).date() if len(merged) else None
-        last = datetime.fromtimestamp(int(merged.ts_ns[-1]) / 1e9, tz=UTC).date() if len(merged) else None
-        lines.append(f"{target}: {len(merged) - len(before):,} new bars; the store now runs {first} to {last} "
-                     f"({len(merged):,} bars).")
+        grouped.setdefault(target, []).append(bars)
+    for target, batches in grouped.items():
+        lines.append(_publish(target, batches, bar_root))
     return lines

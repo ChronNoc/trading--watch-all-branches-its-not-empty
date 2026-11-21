@@ -247,12 +247,26 @@ def _read_reports(reports_root: Path, *, limit: int = 400) -> list[ReportView]:
     if not reports_root.is_dir():
         return []
     reports: list[ReportView] = []
+    files = []
+    from app.research.session_catalog import RESERVED_RESEARCH_DAYS, reserved_session_id
+
     for path in reports_root.rglob("*"):
         if not path.is_file() or path.suffix.lower() not in (".md", ".json"):
             continue
+        if any(part in RESERVED_RESEARCH_DAYS or reserved_session_id(part)
+               for part in path.relative_to(reports_root).parts):
+            continue
         try:
             stat = path.stat()
-            head = path.read_text(encoding="utf-8", errors="replace")[:400]
+            files.append((stat.st_mtime_ns, path, stat.st_size))
+        except OSError:
+            continue
+    from heapq import nlargest
+
+    for modified, path, size in nlargest(limit, files):
+        try:
+            with path.open(encoding="utf-8", errors="replace") as handle:
+                head = handle.read(400)
         except OSError:
             continue
         reports.append(ReportView(
@@ -261,11 +275,9 @@ def _read_reports(reports_root: Path, *, limit: int = 400) -> list[ReportView]:
             covered=_covered_range(path, reports_root),
             provenance=_provenance(path, head),
             path=str(path),
-            modified=_iso(int(stat.st_mtime * 1e9)),
-            size_bytes=stat.st_size,
+            modified=_iso(modified),
+            size_bytes=size,
         ))
-        if len(reports) >= limit:
-            break
     reports.sort(key=lambda report: report.modified, reverse=True)
     return reports
 
@@ -313,7 +325,7 @@ def _read_model_evidence(models_root: Path) -> ModelEvidence:
                 note=str(validation.get("note", "")),
             ))
 
-    validated = sum(1 for attempt in attempts if attempt.state == "VALIDATED")
+    validated = sum(1 for attempt in attempts if attempt.state in {"VALIDATED", "PASSED"})
     best_oos = max((attempt.oos_predictions for attempt in attempts), default=0)
 
     sessions_seen = sessions_trainable = in_sample_labels = 0

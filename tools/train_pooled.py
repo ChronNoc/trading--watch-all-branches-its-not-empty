@@ -22,12 +22,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     from app.runtime.background_limits import apply_background_limits
 
     apply_background_limits()   # one thread, below-normal priority: slow, never overloads the PC
-    from app.machine_learning.challenger_pipeline import (
-        DatasetBuildConfig,
-        build_validated_challenger,
-    )
-    from app.machine_learning.session_training import SessionTrainingConfig
-    from decimal import Decimal
 
     parser = argparse.ArgumentParser(description="Build an offline pooled challenger.")
     parser.add_argument("--raw-root", type=Path, default=Path("data/raw"))
@@ -35,12 +29,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--version", default="0.1.0")
     parser.add_argument("--target-ticks", type=float, default=12.0)
     parser.add_argument("--stop-ticks", type=float, default=8.0)
-    parser.add_argument("--cost-ticks", type=float, default=2.0)
+    parser.add_argument("--cost-ticks", type=float, default=4.48)
     parser.add_argument("--horizon-seconds", type=float, default=300.0)
     parser.add_argument("--sample-interval-seconds", type=float, default=30.0)
     parser.add_argument("--min-train-days", type=int, default=3)
     parser.add_argument("--min-oos-predictions", type=int, default=50)
     args = parser.parse_args(argv)
+    from app.runtime.heavy_work import heavy_work
+
+    with heavy_work(args.raw_root):
+        return _train(args)
+
+
+def _train(args: argparse.Namespace) -> int:
+    from decimal import Decimal
+    from app.machine_learning.challenger_pipeline import DatasetBuildConfig, build_validated_challenger
+    from app.machine_learning.session_training import SessionTrainingConfig
 
     config = DatasetBuildConfig(SessionTrainingConfig(
         target_ticks=Decimal(str(args.target_ticks)),
@@ -57,9 +61,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     validation = result["validation"]
     print(f"dataset:                {result['dataset_id']}")
     print(f"status:                 {result['status']}")
-    print(f"out-of-sample trades:   {validation['oos_predictions']}")
+    print(f"out-of-sample predictions: {validation['oos_predictions']}")
+    print(f"simulated trades taken:    {validation['taken_trades']}")
     print(f"brier score:            {validation['brier_score']}")
-    print(f"beats take-everything:  {validation['beats_baseline']}")
+    print(f"beats one-position baseline: {validation['beats_baseline']}")
     print("runtime loaded:         False")
     print("decision impact:        none")
     if result["status"] != "challenger":

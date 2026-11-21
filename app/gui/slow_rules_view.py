@@ -29,28 +29,34 @@ def build_slow_rules_view(status: dict[str, object]) -> SlowRulesView:
         test_line = ("Strict test: waiting for the NQ and ES one-minute bars. They are bought only by you, in the "
                      "Databento Import window (Data: One-minute bars); the test then runs by itself.")
     elif last is not None and not last.get("coverage_enough"):  # type: ignore[union-attr]
-        first_line = str(last.get("summary") or "").splitlines()[0] if last.get("summary") else ""  # type: ignore[union-attr]
-        test_line = f"Strict test: not enough history yet. {first_line}".strip()
+        test_line = str(last.get("summary") or "Awaiting verified history.")  # type: ignore[union-attr]
     else:
         test_line = "Strict test: the bars are in; the test runs in the background within a few minutes."
-    forward_line = (f"Forward paper record since {prereg.FORWARD_FROM}: {forward_days} trading day(s). "
-                    "Simulated on the 15-minute-delayed feed (shifted to market time) - not real profit.")
+    cutoff = status.get("forward_cutoff")
+    if status.get("forward_certified") is not None:
+        audit = dict(status.get("forward_audit") or {})  # type: ignore[call-overload]
+        audit_days = max((int(entry.get("days", 0)) for entry in audit.values()), default=0)
+        forward_line = (f"Independent paper results cover {forward_days} day(s) after {cutoff}. "
+                        f"The audit ledger includes {audit_days} day(s).")
+    else:
+        forward_line = (f"Paper observations since {prereg.FORWARD_FROM} cover {forward_days} day(s). "
+                        "Independent results require a verified historical cutoff and evaluator.")
     verdicts: dict[str, str] = {}
     source = official or last
     if source is not None:
-        report_rules = {}
         report = source.get("report")  # type: ignore[union-attr]
-        if official is not None:
-            verdicts = {rule: ("PASS" if rule in passed else "FAIL") for rule in prereg.RULES}
-        elif report:
+        report_rules = source.get("rules") or {}  # type: ignore[union-attr]
+        if not report_rules and report:
             import json
 
             try:
                 report_rules = json.loads((Path(str(report)) / "report.json").read_text(encoding="utf-8")).get("rules", {})
             except (OSError, ValueError):
                 report_rules = {}
-            verdicts = {rule: str(dict(report_rules.get(rule, {})).get("status", "NOT TESTED")).replace("_", " ").upper()
-                        for rule in prereg.RULES}
+        for rule in prereg.RULES:
+            default = "PASS" if rule in passed else "NOT TESTED"
+            value = dict(report_rules.get(rule, {})).get("status", default)
+            verdicts[rule] = str(value).replace("_", " ").upper()
     rows = []
     for rule in prereg.RULES:
         entry = dict(forward.get(rule, {}))
@@ -64,7 +70,18 @@ def build_slow_rules_view(status: dict[str, object]) -> SlowRulesView:
             forward_net=f"{net:.2f}" if traded else "",   # formatted by the page's own money helper
             paper="approved" if rule in passed else "watch only",
         ))
-    return SlowRulesView(headline=f"{test_line}\n{forward_line}", rows=tuple(rows))
+    lines = [test_line, forward_line]
+    followup = status.get("prospective")
+    if isinstance(followup, dict):
+        line = f"Separate MNQ execution study: {followup.get('state', 'pending')}."
+        if followup.get("last_scheduled_date"):
+            line += f" Final scheduled session {followup['last_scheduled_date']}."
+        if followup.get("dates"):
+            line += f" Awaiting {len(followup['dates'])} recorded session(s)."
+        if followup.get("reason"):
+            line += f" {followup['reason']}."
+        lines.append(line)
+    return SlowRulesView(headline="\n".join(lines), rows=tuple(rows))
 
 
 class SlowRulesReader:
@@ -75,7 +92,8 @@ class SlowRulesReader:
 
         self._raw_root = Path(raw_root)
         paths = Paths(self._raw_root)
-        self._watched = (paths.official, paths.last_test, paths.ledger, paths.store("NQ"))
+        self._watched = (paths.official, paths.last_test, paths.ledger, paths.store("NQ"), paths.store("ES"),
+                         paths.research_root / "prospective_mnq" / "status.json")
         self._stamp: tuple[object, ...] | None = None
         self._view: SlowRulesView | None = None
 

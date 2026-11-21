@@ -54,6 +54,16 @@ def _training_progress(runtime_dir: Path):  # noqa: ANN202 - TrainingProgress, i
 IMPORT_PIPELINE_CHECK_SECONDS = 600.0
 
 
+def _startup_cycle(raw_root: Path, models_root: Path) -> dict[str, int]:
+    from app.research.autonomous_proposer import run_autonomous_cycle
+    from app.research.import_pipeline import _data_revision
+
+    revision = _data_revision(raw_root)
+    return run_autonomous_cycle(
+        raw_root=raw_root, models_root=models_root, store_root=raw_root.parent / "autonomous",
+        now_ns=time.time_ns(), software_revision=revision, train=False)
+
+
 def _keep_import_pipeline_going(raw_root: Path, log, *, first_check_after: float = 300.0) -> None:  # noqa: ANN001
     """Every few minutes, start the import pipeline's runner if imported work is waiting.
 
@@ -262,18 +272,18 @@ def run_backend(
 
             _t.sleep(5.0)  # let capture initialise first (capture priority)
             try:
-                from app.research.autonomous_proposer import run_autonomous_cycle
+                from app.runtime.heavy_work import heavy_work
+                from app.runtime.offline_supervisor import supervised_call
 
-                revision = __import__("subprocess").run(
-                    ["git", "rev-parse", "--short", "HEAD"], capture_output=True,
-                    text=True, timeout=10, check=False).stdout.strip() or "unknown"
-                result = run_autonomous_cycle(
-                    now_ns=time.time_ns(), software_revision=revision, train=_autonomous_train,
-                    progress=_training_progress(runtime_dir) if _autonomous_train else None,
-                    train_revision=revision)   # this code's own candidates, not every older copy
+                with heavy_work(config.output_root):
+                    result = supervised_call(_startup_cycle, config.output_root, config.models_root)
+                if _autonomous_train:
+                    from app.research.import_pipeline import ensure_import_pipeline
+
+                    ensure_import_pipeline(config.output_root)
                 logger.info(
-                    "autonomous cycle: %s proposed, %s data-validated, %s offline-trained (revision %s)",
-                    result["proposed"], result["data_validated"], result["offline_trained"], revision)
+                    "autonomous cycle: %s proposed, %s data-validated; model scheduling uses the import queue",
+                    result["proposed"], result["data_validated"])
             except Exception as error:  # noqa: BLE001 - optional work never crashes the backend
                 logger.warning("autonomous cycle skipped: %s", error)
 

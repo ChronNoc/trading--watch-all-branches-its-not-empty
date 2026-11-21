@@ -47,6 +47,7 @@ THEMES = DASHBOARD_THEMES
 
 # Training run state -> header badge word; the theme state comes from the one shared table.
 _TRAINING_HEADER = {
+    "queued": ("TRAINING QUEUED", BADGE_STATES["queued"]),
     "running": ("TRAINING", BADGE_STATES["running"]),
     "finished": ("TRAINING DONE", BADGE_STATES["finished"]),
     "stopped": ("TRAINING STOPPED", BADGE_STATES["stopped"]),

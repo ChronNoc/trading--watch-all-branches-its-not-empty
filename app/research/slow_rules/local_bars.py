@@ -14,6 +14,7 @@ read, never the order book, so a whole day is a few seconds of work.
 from __future__ import annotations
 
 import json
+import hashlib
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -28,7 +29,8 @@ from app.research.session_catalog import (
     SessionEntry,
     build_catalog,
 )
-from app.research.slow_rules.bars import NEW_YORK, NS, MinuteBars, Session, bars_from_trades, contract_code, sessions
+from app.research.slow_rules.bars import AMBIGUOUS_CONTRACT, NEW_YORK, NS, MinuteBars, Session, bars_from_trades, contract_code, sessions
+from app.research.slow_rules import prereg
 
 _RTH = (time(9, 30), time(16, 0))
 
@@ -42,6 +44,8 @@ class Recording:
     delay_ns: int
     start_ns: int          # recorded clock
     end_ns: int | None     # recorded clock; None while it is still being written
+    provider_id: int | None = None
+    provider_symbol: str = ""
 
 
 def rth_window_ns(day: date) -> tuple[int, int]:
@@ -76,12 +80,17 @@ def recordings(raw_root: Path, catalog: Iterable[SessionEntry] | None = None) ->
         start = _parse_ns(entry.utc_start)
         if start is None:
             continue
+        chosen = manifest["import_source"].get("instrument") if databento else None
+        chosen = chosen if isinstance(chosen, dict) else {}
+        provider_id = chosen.get("instrument_id")
         found.append(Recording(
             folder=entry.manifest_path.parent,
             databento=databento,
             delay_ns=0 if databento else int(entry.feed_delay_minutes) * 60 * NS,
             start_ns=start,
             end_ns=_parse_ns(entry.utc_end),
+            provider_id=provider_id if isinstance(provider_id, int) and provider_id > 0 else None,
+            provider_symbol=str(chosen.get("symbol") or ""),
         ))
     return found
 
@@ -115,16 +124,26 @@ def _read_trades(recording: Recording, window: tuple[int, int]) -> tuple[np.ndar
     price = np.asarray(table.column("price").cast("float64").to_numpy(), np.float64)
     size = np.asarray(table.column("size").cast("float64").to_numpy(), np.float64)
     names = table.column("instrument").to_pylist()
-    # The contract MONTH, the same on every source: a live MNQZ6, a Databento MNQ.v.0 (named by
-    # the date's front contract) and bought NQ bars all agree, so the roll guard can compare them.
     day = datetime.fromtimestamp(window[0] / NS, tz=NEW_YORK).date()
-    codes = {name: contract_code(str(name), day) for name in set(names)}
+    codes = {}
+    for name in set(names):
+        text = str(name).strip().upper()
+        expiry = contract_code(text, day) if text.startswith("MNQ") else AMBIGUOUS_CONTRACT
+        if expiry >= 0:
+            # Provider instrument IDs are uint32; keep explicit MNQ month codes in a disjoint namespace.
+            codes[name] = (1 << 32) + expiry
+        elif text == "MNQ.V.0" and recording.provider_id is not None and recording.provider_symbol.upper() == text:
+            codes[name] = recording.provider_id
+        else:
+            codes[name] = AMBIGUOUS_CONTRACT
     return ts, price, size, np.asarray([codes[name] for name in names], np.int64)
 
 
 def day_bars(raw_root: Path, day: date, *, found: list[Recording] | None = None,
              now_ns: int | None = None) -> tuple[MinuteBars, str]:
     """The regular-hours bars of ``day`` and where they came from ('' when there are none)."""
+    if day in prereg.HOLDOUT_DATES:
+        return MinuteBars.empty(), "reserved for the final independent check"
     window = rth_window_ns(day)
     now_ns = now_ns if now_ns is not None else int(datetime.now(UTC).timestamp() * NS)
     candidates = [recording for recording in (found if found is not None else recordings(raw_root))
@@ -155,6 +174,19 @@ def recorded_days(found: Iterable[Recording], now_ns: int | None = None) -> list
     return sorted(days)
 
 
+def recording_versions(found: Iterable[Recording]) -> dict[Path, str]:
+    """Cheap revision tokens for atomically published recording parts and their manifests."""
+    from app.runtime.file_identity import change_stamp
+    versions = {}
+    for recording in found:
+        digest = hashlib.sha256(b"MNQ contract identity v2")
+        for path in [recording.folder / "session_manifest.json", *_trade_files(recording.folder)]:
+            stat = path.stat()
+            digest.update(str((path.name, stat.st_ino, stat.st_size, stat.st_mtime_ns, change_stamp(path, stat))).encode())
+        versions[recording.folder] = digest.hexdigest()
+    return versions
+
+
 def local_session(raw_root: Path, day: date, **kwargs: object) -> tuple[Session | None, str]:
     """``day`` as a :class:`Session` (None when nothing was recorded) and its source."""
     bars, source = day_bars(raw_root, day, **kwargs)  # type: ignore[arg-type]
@@ -175,6 +207,7 @@ class LocalDays:
         self.cache_path = Path(cache_path) if cache_path is not None else None
         self.found = found if found is not None else recordings(self.raw_root)
         self.now_ns = now_ns if now_ns is not None else int(datetime.now(UTC).timestamp() * NS)
+        self._versions = recording_versions(self.found)
         self._index: dict[str, dict[str, object]] = {}
         self._cached: dict[date, Session] = {}
         self._fresh: dict[date, tuple[Session | None, str]] = {}
@@ -188,8 +221,9 @@ class LocalDays:
                     self._index = dict(json.loads(index_path.read_text(encoding="utf-8")))
                 except (OSError, json.JSONDecodeError):
                     self._index = {}
-            wanted = {date.fromisoformat(day) for day in self._index}
-            self._cached = {session.day: session for session in sessions(read_store(self.cache_path))
+            wanted = {day for key, item in self._index.items() if (day := date.fromisoformat(key)) not in prereg.HOLDOUT_DATES
+                      and item.get("input_revision") == self.revision(day)}
+            self._cached = {session.day: session for session in sessions(read_store(self.cache_path, exclude=prereg.HOLDOUT_DATES))
                             if session.day in wanted}
 
     def _index_path(self) -> Path:
@@ -197,9 +231,17 @@ class LocalDays:
         return self.cache_path.with_name(self.cache_path.stem + ".days.json")
 
     def days(self) -> list[date]:
-        return recorded_days(self.found, self.now_ns)
+        return [day for day in recorded_days(self.found, self.now_ns) if day not in prereg.HOLDOUT_DATES]
+
+    def revision(self, day: date) -> str:
+        """Input revisions of the recordings intersecting this market date."""
+        window = rth_window_ns(day)
+        inputs = sorted(self._versions[r.folder] for r in self.found if _covers(r, window, self.now_ns))
+        return hashlib.sha256("|".join(inputs).encode()).hexdigest()
 
     def get(self, day: date) -> tuple[Session | None, str]:
+        if day in prereg.HOLDOUT_DATES:
+            return None, "reserved for the final independent check"
         key = day.isoformat()
         if day in self._cached:
             return self._cached[day], str(self._index.get(key, {}).get("source", ""))
@@ -212,7 +254,7 @@ class LocalDays:
                        if _covers(recording, window, self.now_ns))
         if finished and session is not None and self.cache_path is not None:
             self._cached[day] = session
-            self._index[key] = {"source": source, "minutes": session.minutes_present}
+            self._index[key] = {"source": source, "minutes": session.minutes_present, "input_revision": self.revision(day)}
             self._dirty = True
         return session, source
 
@@ -223,7 +265,10 @@ class LocalDays:
         from app.research.slow_rules.bars import write_store
 
         write_store(self.cache_path, _sessions_to_bars(list(self._cached.values())))
-        self._index_path().write_text(json.dumps(self._index, indent=1, sort_keys=True), encoding="utf-8")
+        index_path = self._index_path()
+        temporary = index_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self._index, indent=1, sort_keys=True), encoding="utf-8")
+        temporary.replace(index_path)
         self._dirty = False
 
 
@@ -237,7 +282,7 @@ def _sessions_to_bars(days: list[Session]) -> MinuteBars:
     for session in days:
         # Daylight saving never changes inside regular hours, so minute k is 09:30 + k.
         opening_ns = int(datetime.combine(session.day, time(9, 30), tzinfo=NEW_YORK).timestamp()) * NS
-        present = np.flatnonzero(session.instrument >= 0)
+        present = np.flatnonzero(session.instrument != -1)
         columns[0].append(opening_ns + present.astype(np.int64) * MINUTE_NS)
         for slot, array in enumerate((session.open, session.high, session.low, session.close, session.volume), 1):
             columns[slot].append(array[present])

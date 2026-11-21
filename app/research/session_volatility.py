@@ -32,6 +32,7 @@ from pathlib import Path
 from statistics import median
 
 from app.research.causal_context import NEW_YORK, RTH_OPEN, trading_day_for_timestamp
+from app.research.session_catalog import RESERVED_RESEARCH_DAYS, reserved_session_id
 
 FIRST_HOUR_END = time(10, 30)
 CACHE_VERSION = 1
@@ -115,6 +116,8 @@ def read_first_hour_sample(
 
     from app.research.replay_loader import _stream_paths
 
+    if trading_day.isoformat() in RESERVED_RESEARCH_DAYS or reserved_session_id(session_id):
+        return None
     low_ns, high_ns = first_hour_window_ns(trading_day)
     high_price: Decimal | None = None
     low_price: Decimal | None = None
@@ -191,8 +194,12 @@ class SessionVolatilityCache:
     def all_samples(self) -> list[FirstHourSample]:
         found: list[FirstHourSample] = []
         for session_id, record in self.sessions.items():
+            if reserved_session_id(session_id):
+                continue
             for raw in record.get("samples", []) if isinstance(record.get("samples"), list) else []:
                 try:
+                    if raw["trading_day"] in RESERVED_RESEARCH_DAYS:
+                        continue
                     found.append(
                         FirstHourSample(
                             trading_day=str(raw["trading_day"]),
@@ -252,12 +259,22 @@ def update_cache(
     progress: Callable[[str], None] | None = None,
 ) -> UpdateSummary:
     """Fill the cache for every finished real session that is not yet current."""
+    from app.runtime.heavy_work import heavy_work
+
+    with heavy_work(raw_root):
+        return _update_cache(raw_root, cache_path, progress=progress)
+
+
+def _update_cache(raw_root: Path, cache_path: Path, *, progress: Callable[[str], None] | None) -> UpdateSummary:
     from app.research.session_catalog import PROVENANCE_SYNTHETIC, build_catalog
 
     cache = load_cache(cache_path)
     analysed = cached = no_hour = unfinished = 0
     errors: list[str] = []
     for entry in sorted(build_catalog(raw_root), key=lambda item: item.session_id):
+        if entry.reserved_for_research:
+            cache.sessions.pop(entry.session_id, None)
+            continue
         if entry.provenance == PROVENANCE_SYNTHETIC or not entry.finalized or entry.active:
             unfinished += 1
             continue
@@ -333,6 +350,8 @@ class VolatilityRegimeTable:
         """One value per day: the sample that saw the most trades (the fullest recording)."""
         best: dict[date, FirstHourSample] = {}
         for sample in samples:
+            if sample.trading_day in RESERVED_RESEARCH_DAYS or reserved_session_id(sample.session_id):
+                continue
             day = date.fromisoformat(sample.trading_day)
             if day not in best or sample.trades > best[day].trades:
                 best[day] = sample

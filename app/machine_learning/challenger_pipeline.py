@@ -11,6 +11,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from functools import lru_cache
 from typing import Mapping, Sequence
 
 from app.machine_learning.feature_contract import (
@@ -24,16 +25,30 @@ from app.machine_learning.session_training import (
     SessionTrainingConfig,
     build_session_training_rows,
     build_session_training_rows_many,
+    row_uses_reserved_history,
 )
 from app.machine_learning.training_progress import TrainingProgress
 from app.research.session_catalog import SessionEntry, build_catalog
 
 DATASET_SCHEMA_VERSION = 1
-LABEL_CONTRACT_VERSION = "causal-triple-barrier-v2-resolution-provenance"
+LABEL_CONTRACT_VERSION = "causal-triple-barrier-v3-marked-exits-continuity"
 # One session's rows are kept on disk under a key made of everything that defines them (the
 # session's source-file hashes, the feature and label contracts, the label settings). Raise this
 # when the rows a session yields could change while all of those stay the same.
 SESSION_ROWS_VERSION = 1
+
+
+@lru_cache(maxsize=1)
+def row_builder_sha256() -> str:
+    """Identify the replay and labeling implementation loaded by this worker."""
+    root = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    for name in ("machine_learning/feature_contract", "machine_learning/session_training",
+                 "machine_learning/triple_barrier", "market/features", "market/state", "strategy/causal_window",
+                 "strategy/order_flow", "research/causal_context", "research/replay_loader", "research/session_pass"):
+        digest.update(name.encode())
+        digest.update((root / (name + ".py")).read_bytes().replace(b"\r\n", b"\n"))
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +221,7 @@ def build_challenger_dataset(
 
     core: dict[str, object] = {
         "schema_version": DATASET_SCHEMA_VERSION,
+        "row_builder_sha256": row_builder_sha256(),
         "feature_contract_version": FEATURE_CONTRACT_VERSION,
         "feature_columns": list(FEATURE_COLUMNS),
         "feature_contract": feature_descriptor,
@@ -252,7 +268,7 @@ def build_validated_challenger(
     model_version: str = "0.1.0",
     target_ticks: float = 12.0,
     stop_ticks: float = 8.0,
-    cost_ticks: float = 2.0,
+    cost_ticks: float = 4.48,
     min_train_days: int = 3,
     min_oos_predictions: int = 50,
     progress: TrainingProgress | None = None,
@@ -305,7 +321,9 @@ def build_validated_challenger(
         "minimum_evaluated_days": validation.evaluated_days >= min_train_days,
         "positive_incremental_expectancy": validation.beats_baseline,
     }
-    validation_state = "PASSED" if all(gates.values()) else "REJECTED"
+    sufficient = all(value for key, value in gates.items() if key != "positive_incremental_expectancy")
+    validation_state = ("INSUFFICIENT_DATA" if not sufficient else
+                        "PASSED" if gates["positive_incremental_expectancy"] else "REJECTED")
     validation_payload: dict[str, object] = {
         **validation.to_json(),
         "target_ticks": str(target_ticks),
@@ -315,6 +333,8 @@ def build_validated_challenger(
         "minimum_oos_predictions": min_oos_predictions,
         "gates": gates,
         "validation_state": validation_state,
+        "baseline_policy": "Always enter the first eligible timestamp while flat, long first on a directional tie.",
+        "stress_extra_round_trip_ticks": "2",
         "scope": "offline walk-forward only; no runtime loading or decision impact",
     }
     attempt_core = {
@@ -331,7 +351,7 @@ def build_validated_challenger(
     )
     if validation_state != "PASSED":
         return {
-            "status": "rejected",
+            "status": "insufficient_data" if validation_state == "INSUFFICIENT_DATA" else "rejected",
             "attempt_id": attempt_id,
             "attempt_path": str(attempt_path),
             "dataset_id": dataset.dataset_id,
@@ -470,6 +490,7 @@ def _identical_published_dataset(
             continue
         if (not isinstance(manifest, dict)
                 or manifest.get("schema_version") != DATASET_SCHEMA_VERSION
+                or manifest.get("row_builder_sha256") != row_builder_sha256()
                 or manifest.get("feature_contract_version") != FEATURE_CONTRACT_VERSION
                 or manifest.get("feature_contract_sha256") != feature_hash
                 or manifest.get("label_contract_version") != LABEL_CONTRACT_VERSION
@@ -499,7 +520,12 @@ def _identical_published_dataset(
             continue
         if _sha256_bytes(payload) != manifest.get("rows_sha256"):
             continue
-        rows = tuple(json.loads(line) for line in payload.decode("utf-8").splitlines() if line)
+        try:
+            rows = tuple(json.loads(line) for line in payload.decode("utf-8").splitlines() if line)
+            if any(not isinstance(row, dict) or row_uses_reserved_history(row) for row in rows):
+                continue
+        except (ValueError, OverflowError, OSError):
+            continue
         return DatasetBuildResult(dataset_id=str(manifest["dataset_id"]), rows=rows, manifest=manifest,
                                   dataset_path=dataset_path, manifest_path=manifest_path)
     return None
@@ -519,19 +545,22 @@ def _source_paths(session_dir: Path, manifest_path: Path) -> tuple[Path, ...]:
     return tuple(paths)
 
 
-# Hashes already computed in this process, by (path, size, modification time). One training run
+# Hashes already computed in this process, keyed by file identity, size and change stamps. One training run
 # builds a dataset per size and model kind, each of which hashes every eligible session's files
 # (gigabytes per imported day); an unchanged file is read once. The check that a session did not
 # change WHILE it was replayed never uses this: it always reads the bytes again.
-_REMEMBERED_FILE_HASHES: dict[tuple[str, int, int], str] = {}
+_REMEMBERED_FILE_HASHES: dict[tuple[str, int, int, int, int, int], str] = {}
 
 
 def _hash_paths(paths: tuple[Path, ...], *, base: Path, remember: bool = False) -> list[dict[str, object]]:
+    from app.runtime.file_identity import change_stamp
+
     records: list[dict[str, object]] = []
     for path in sorted(paths, key=lambda item: str(item)):
         stat = path.stat()
-        if remember:
-            key = (str(path), stat.st_size, stat.st_mtime_ns)
+        stamp = change_stamp(path, stat) if remember else None
+        if stamp is not None:
+            key = (str(path), stat.st_size, stat.st_mtime_ns, stamp, stat.st_dev, stat.st_ino)
             digest = _REMEMBERED_FILE_HASHES.get(key)
             if digest is None:
                 digest = _REMEMBERED_FILE_HASHES[key] = _sha256_file(path)
@@ -564,6 +593,7 @@ class SessionRowsStatus:
     sizes: int = 0          # configurations replayed in this call
     rows: int = 0
     detail: str = ""
+    artifacts: tuple[str, ...] = ()
 
 
 def _session_rows_key(
@@ -574,6 +604,7 @@ def _session_rows_key(
 ) -> str:
     core = {
         "session_rows_version": SESSION_ROWS_VERSION,
+        "row_builder_sha256": row_builder_sha256(),
         "session_id": session_id,
         "input_files": input_files,
         "feature_contract_version": FEATURE_CONTRACT_VERSION,
@@ -601,8 +632,10 @@ def _load_session_rows(path: Path) -> tuple[list[dict[str, object]], SessionData
     if _sha256_bytes(_canonical_json(rows)) != document.get("rows_sha256"):
         return None
     try:
+        if any(not isinstance(row, dict) or row_uses_reserved_history(row) for row in rows):
+            return None
         return rows, SessionDatasetSummary(**summary)
-    except TypeError:
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -633,6 +666,7 @@ class SessionRowsPlan:
     source_paths: tuple[Path, ...]
     input_files: list[dict[str, object]]
     missing: tuple[tuple[DatasetBuildConfig, Path], ...]
+    artifacts: tuple[str, ...]
 
     @property
     def training_configs(self) -> list[SessionTrainingConfig]:
@@ -648,10 +682,13 @@ def plan_session_rows(
     configs: Sequence[DatasetBuildConfig],
 ) -> SessionRowsPlan:
     """Hash the session's files and list the configurations whose rows are not stored for them."""
+    if entry.reserved_for_research:
+        raise ValueError("reserved trading day")
     session_dir = entry.manifest_path.parent
     source_paths = _source_paths(session_dir, entry.manifest_path)
     before = _hash_paths(source_paths, base=raw_root)
     missing: list[tuple[DatasetBuildConfig, Path]] = []
+    artifacts = []
     for config in configs:
         config.training.validate()
         feature_hash = feature_contract_sha256(
@@ -661,9 +698,10 @@ def plan_session_rows(
         )
         path = _session_rows_path(
             output_root, entry.session_id, _session_rows_key(entry.session_id, before, config, feature_hash))
+        artifacts.append(str(path))
         if _load_session_rows(path) is None:
             missing.append((config, path))
-    return SessionRowsPlan(entry, Path(raw_root), source_paths, before, tuple(missing))
+    return SessionRowsPlan(entry, Path(raw_root), source_paths, before, tuple(missing), tuple(artifacts))
 
 
 def store_session_rows(
@@ -672,15 +710,19 @@ def store_session_rows(
 ) -> SessionRowsStatus:
     """Store the rows a replay built for ``plan.training_configs``, unless the session changed meanwhile."""
     entry = plan.entry
+    if entry.reserved_for_research:
+        raise ValueError("reserved trading day")
     after_paths = _source_paths(entry.manifest_path.parent, entry.manifest_path)
     if plan.source_paths != after_paths or plan.input_files != _hash_paths(after_paths, base=plan.raw_root):
         raise RuntimeError(f"source session changed during dataset build: {entry.session_id}")
     if len(built) != len(plan.missing):
         raise ValueError("one (rows, summary) pair is needed for every missing configuration")
+    if any(row_uses_reserved_history(row) for rows, _summary in built for row in rows):
+        raise ValueError("cannot store rows from a reserved trading day")
     for (_config, path), (rows, summary) in zip(plan.missing, built):
         _store_session_rows(path, rows, summary)
     return SessionRowsStatus(entry.session_id, "built", sizes=len(plan.missing),
-                             rows=sum(len(rows) for rows, _summary in built))
+                             rows=sum(len(rows) for rows, _summary in built), artifacts=plan.artifacts)
 
 
 def prepare_session_rows(
@@ -699,7 +741,7 @@ def prepare_session_rows(
     try:
         plan = plan_session_rows(entry, raw_root=raw_root, output_root=output_root, configs=configs)
         if not plan.missing:
-            return SessionRowsStatus(entry.session_id, "stored")
+            return SessionRowsStatus(entry.session_id, "stored", artifacts=plan.artifacts)
         return store_session_rows(
             plan, build_session_training_rows_many(entry.manifest_path.parent, plan.training_configs))
     except Exception as error:  # noqa: BLE001 - one bad session must not stop the others

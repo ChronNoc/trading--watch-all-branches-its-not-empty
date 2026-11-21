@@ -31,10 +31,6 @@ def _discover_sessions(raw_root: Path) -> list[Path]:
 def main(argv: Sequence[str] | None = None) -> int:
     """Train per-session models for one session or every recorded session."""
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from app.machine_learning.session_training import (
-        SessionTrainingConfig,
-        train_session_model,
-    )
 
     parser = argparse.ArgumentParser(description="Per-session triple-barrier training.")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -47,6 +43,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--stop-ticks", type=int, default=8)
     parser.add_argument("--horizon-seconds", type=float, default=300.0)
     args = parser.parse_args(argv)
+    from app.runtime.background_limits import apply_background_limits
+    from app.runtime.heavy_work import heavy_work
+
+    apply_background_limits()
+    with heavy_work(args.raw_root):
+        return _train(args)
+
+
+def _train(args: argparse.Namespace) -> int:
+    from app.machine_learning.session_training import SessionTrainingConfig, train_session_model
 
     from decimal import Decimal
 

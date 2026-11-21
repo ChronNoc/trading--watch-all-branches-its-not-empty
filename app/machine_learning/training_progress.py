@@ -12,14 +12,16 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 DEFAULT_PROGRESS_PATH = Path("runtime/training_progress.json")
 # A run's state -> the theme's semantic badge state: ONE table for every place that shows a run.
-BADGE_STATES = {"running": "neutral", "finished": "ok", "stopped": "warn", "failed": "fail"}
+BADGE_STATES = {"queued": "neutral", "running": "neutral", "finished": "ok", "stopped": "warn", "failed": "fail"}
 _WRITE_EVERY_SECONDS = 1.0
 # A running run rewrites the file at least this often; older means it stopped without saying so
 # (closed, crashed, the PC restarted).
@@ -135,6 +137,20 @@ class TrainingProgress:
         self._state.update(status="failed", message=message)
         self._write(force=True)
 
+    def queued(self, message: str) -> None:
+        """Report that a durable request is waiting for resource admission."""
+        self._state.update(status="queued", stage="waiting", message=message)
+        self._write(force=True)
+
+    def resume_published_progress(self) -> None:
+        """Continue the same run after its child wrote progress under the shared slot."""
+        try:
+            state = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(state, dict) and state.get("started_at") == self._started:
+            self._state.update(state)
+
     # -- writing --------------------------------------------------------------------------------
 
     def _write(self, *, force: bool = False) -> None:
@@ -220,6 +236,47 @@ def read_training_progress(
     path: Path = DEFAULT_PROGRESS_PATH, *, now: float | None = None,
 ) -> TrainingProgressView | None:
     """The latest run's progress, or None when no run has written any (or it cannot be read)."""
+    from app.runtime.heavy_work import exclusive_file
+
+    view = _published_progress(path, now=now)
+    waiting = Path(path).with_suffix(".queue.lock")
+    if (view is None or view.state != "running") and waiting.is_file():
+        with exclusive_file(waiting) as free:
+            if not free:
+                return TrainingProgressView("queued", 0.0, "Imported data is queued",
+                                            "Waiting for the offline worker", view.results if view else ())
+    return view
+
+
+@lru_cache(maxsize=16)
+def _saved_model_outcomes(report: Path, mtime_ns: int, size: int) -> str:
+    """Summarize the immutable validation attempts behind a completed import report."""
+    try:
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        states = Counter(str(item["validation_state"]).lower() for item in payload["model_attempts"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return "Model validation: " + ", ".join(f"{count} {name}" for name, count in sorted(states.items())) if states else ""
+
+
+def _completed_model_summary(path: Path, message: str) -> str:
+    _, marker, ref = message.rpartition("Report: ")
+    if not marker:
+        return ""
+    report = Path(ref).with_suffix(".json")
+    root = path.resolve().parent.parent
+    if report.name != "import_pipeline.json" or report.parent.parent not in (
+        root / "reports" / "import_pipeline", root / "data" / "reports" / "import_pipeline",
+    ):
+        return ""
+    try:
+        stat = report.stat()
+    except OSError:
+        return ""
+    return _saved_model_outcomes(report, stat.st_mtime_ns, stat.st_size)
+
+
+def _published_progress(path: Path, *, now: float | None) -> TrainingProgressView | None:
     try:
         state = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -251,7 +308,11 @@ def read_training_progress(
     if status == "running" and now - updated > STALE_AFTER_SECONDS:
         status = "stopped"
     if status == "finished":
-        return TrainingProgressView("finished", 1.0, "Training finished", str(state.get("message") or ""), results)
+        message = str(state.get("message") or "")
+        summary = _completed_model_summary(path, message)
+        return TrainingProgressView("finished", 1.0, "Training finished", message, (*results, summary) if summary else results)
+    if status == "queued":
+        return TrainingProgressView(status, 0.0, "Waiting for the offline worker", str(state.get("message") or ""), results)
     if status in ("failed", "stopped"):
         why = str(state.get("message") or "") if status == "failed" else (
             f"no update for {int((now - updated) // 60)} min: the run was closed or the PC restarted")

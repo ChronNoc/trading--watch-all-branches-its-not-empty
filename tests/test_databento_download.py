@@ -419,6 +419,77 @@ def test_a_lost_purchase_reply_is_found_in_the_account_not_bought_again(tmp_path
     assert read_ledger(download_folder(raw)) == {"2025-07-15": "GLBX-0001"}
 
 
+def test_stale_and_concurrent_confirmations_cannot_rebuy(tmp_path: Path, monkeypatch) -> None:
+    from app.importers.databento_purchase import submission_lock
+
+    fake, raw = FakeDatabento(), tmp_path / "raw"
+    first = one_paid_day(fake, raw, monkeypatch)
+    second = one_paid_day(fake, raw, monkeypatch)
+    with submission_lock(download_folder(raw)), pytest.raises(DatabentoError, match="Another Databento"):
+        download_plan(client(fake), second, raw, confirmed_cost=second.total_cost, sleep=lambda _: None)
+    assert not fake.bought()
+    download_plan(client(fake), first, raw, confirmed_cost=first.total_cost, sleep=lambda _: None)
+    with pytest.raises(DatabentoError, match="changed after the quote"):
+        download_plan(client(fake), second, raw, confirmed_cost=second.total_cost, sleep=lambda _: None)
+    assert len(fake.bought()) == 1
+
+
+def test_recover_charge_after_local_ledger_write_interrupted(tmp_path: Path, monkeypatch) -> None:
+    fake, raw = FakeDatabento(), tmp_path / "raw"
+    plan = one_paid_day(fake, raw, monkeypatch)
+    def interrupted(*args, **kwargs) -> None:
+        raise OSError("disk interrupted")
+    with monkeypatch.context() as patch:
+        patch.setattr(downloads, "write_ledger", interrupted)
+        with pytest.raises(OSError, match="disk interrupted"):
+            download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda _: None)
+    resumed = one_paid_day(fake, raw, monkeypatch)
+    assert len(fake.bought()) == 1 and resumed.total_cost == 0
+    assert len(download_plan(client(fake), resumed, raw, confirmed_cost=D("0"), sleep=lambda _: None)) == 1
+    assert len(fake.bought()) == 1
+
+
+def test_wrong_day_in_paid_mbp_file_cannot_publish(tmp_path: Path) -> None:
+    fake, raw = FakeDatabento(), tmp_path / "raw"
+    fake.files_by_day = {"2025-07-15": daily_files(tmp_path)["2025-07-16"]}
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 15), now=NOW)
+    files = download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda _: None)
+    result, = import_many(files, ImportOptions(out_root=raw))
+    assert result.status == "failed" and any("outside its paid UTC date" in detail for detail in result.problems)
+    assert files[0].exists() and not imported_days(raw)
+
+
+def test_paid_mbp_bytes_changed_after_verified_download_are_kept(tmp_path: Path) -> None:
+    fake, raw = FakeDatabento(daily_files(tmp_path)), tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 15), now=NOW)
+    path, = download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda _: None)
+    # A replacement is still a valid MBP file with readable headers, but the receipt names the original bytes.
+    path.write_bytes(fake.files_by_day["2025-07-16"])
+    result, = import_many([path], ImportOptions(out_root=raw))
+    assert result.status == "failed" and any("checksum mismatch" in detail for detail in result.problems)
+    assert path.exists() and not imported_days(raw)
+
+
+def test_paid_mbp_rows_must_be_inside_the_requested_hours(tmp_path: Path) -> None:
+    fake, raw = FakeDatabento(daily_files(tmp_path)), tmp_path / "raw"
+    plan = plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 15), now=NOW, rth_only=True)
+    path, = download_plan(client(fake), plan, raw, confirmed_cost=plan.total_cost, sleep=lambda _: None)
+    result, = import_many([path], ImportOptions(out_root=raw))
+    assert result.status == "failed" and "paid UTC date or hours" in str(result.problems)
+    assert path.exists() and not imported_days(raw)
+
+
+def test_corrupt_job_hours_cannot_authorize_rebuy(tmp_path: Path) -> None:
+    fake, raw = FakeDatabento(), tmp_path / "raw"
+    folder = download_folder(raw)
+    folder.mkdir()
+    (folder / downloads.LEDGER_FILE).write_text(json.dumps(
+        {"version": 2, "days": {"2025-07-15": "GLBX-1"}, "hours": {"2025-07-15": "corrupt"}}))
+    with pytest.raises(DatabentoError, match="ledger is invalid"):
+        plan_download(client(fake), raw, date(2025, 7, 15), date(2025, 7, 15), now=NOW)
+    assert not fake.requests
+
+
 def test_a_lost_purchase_request_stops_without_buying_and_says_how_to_be_sure(tmp_path: Path, monkeypatch) -> None:
     fake = FakeDatabento()
     raw = tmp_path / "raw"
@@ -459,9 +530,14 @@ def test_a_busy_databento_is_told_apart_from_a_refusal(code: int) -> None:
 # --- end to end: buy, download, import, and the next plan has nothing left ---------------------------
 
 
-def daily_files(tmp_path: Path, days: int = 3) -> dict[str, bytes]:
+def daily_files(tmp_path: Path, days: int = 3, *, trading_hours: bool = False) -> dict[str, bytes]:
     rows = day_rows(days, rows_per_day=300)
     column = mbp_header().index("ts_recv")
+    if trading_hours:
+        # July's 09:30 New York opening bell is at 13:30 UTC.
+        for row in rows:
+            for field in (column, mbp_header().index("ts_event")):
+                row[field] = str(int(row[field]) + 13 * 3_600_000_000_000 + 30 * 60_000_000_000)
     out: dict[str, bytes] = {}
     for offset in range(days):
         day = datetime.fromtimestamp((BASE_TS + offset * DAY_NS) // 10**9, tz=UTC).date().isoformat()

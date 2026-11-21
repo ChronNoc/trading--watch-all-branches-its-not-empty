@@ -56,7 +56,7 @@ def _session(raw: Path, day: int, *, protocol: str = "1.2", provider: str = "pyt
             "instrument": "MNQ", "sequence_id": index + 1,
             "stream_sequence": sequence,
         })
-    rec.finalize(clean_shutdown=True)
+    rec.finalize(clean_shutdown=True, ended_at_utc=rec.session_start_utc + timedelta(minutes=15))
     return rec.session_dir
 
 
@@ -164,7 +164,7 @@ def test_dataset_manifest_contains_reproducibility_contract(tmp_path: Path) -> N
     assert manifest["feature_contract"]["columns"] == manifest["feature_columns"]
     assert manifest["feature_contract"]["runtime_effect"] == "none; feature construction only"
     assert manifest["feature_contract_sha256"]
-    assert manifest["label_contract_version"] == "causal-triple-barrier-v2-resolution-provenance"
+    assert manifest["label_contract_version"] == "causal-triple-barrier-v3-marked-exits-continuity"
     assert manifest["row_count"] == len(result.rows)
     assert manifest["positive_labels"] + manifest["negative_labels"] == len(result.rows)
     assert manifest["minimum_timestamp_ns"] < manifest["maximum_timestamp_ns"]
@@ -247,7 +247,7 @@ def test_failed_validation_writes_attempt_but_no_registry(tmp_path: Path) -> Non
         raw, models, config=_config(), min_train_days=3, min_oos_predictions=50,
         target_ticks=6.0, stop_ticks=6.0,
     )
-    assert result["status"] == "rejected"
+    assert result["status"] == "insufficient_data" and result["validation"]["validation_state"] == "INSUFFICIENT_DATA"
     assert list((models / "attempts").glob("*.json"))
     assert not (models / "registry").exists()
     assert not (models / "challengers").exists()
@@ -361,14 +361,14 @@ def test_rows_for_every_size_are_prepared_in_one_replay(tmp_path: Path, monkeypa
     expected = [build_challenger_dataset(raw, config=config) for config in configs]
 
     replays = 0
-    real_stream = training.stream_session_events
+    real_stream = training.stream_session_events_with_stats
 
     def counted(*args: object, **kwargs: object):  # noqa: ANN202
         nonlocal replays
         replays += 1
         return real_stream(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(training, "stream_session_events", counted)
+    monkeypatch.setattr(training, "stream_session_events_with_stats", counted)
     status = prepare_session_rows(entry, raw_root=raw, output_root=output, configs=configs)
     assert (status.outcome, status.sizes, replays) == ("built", 2, 1)
     assert status.rows == sum(len(dataset.rows) for dataset in expected)

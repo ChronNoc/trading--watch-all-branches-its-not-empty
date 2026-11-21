@@ -22,6 +22,7 @@ MINUTE_NS = 60 * NS
 DAY_NS = 86_400 * NS
 RTH_START_MINUTE = 9 * 60 + 30
 RTH_MINUTES = 390
+AMBIGUOUS_CONTRACT = -2
 _EPOCH = date(1970, 1, 1)
 
 
@@ -56,6 +57,9 @@ class MinuteBars:
             return cls.empty()
         order = np.argsort(ts, kind="stable")
         ts, inst = ts[order], inst[order]
+        starts = np.flatnonzero(np.r_[True, ts[1:] != ts[:-1]])
+        if np.any(np.minimum.reduceat(inst, starts) != np.maximum.reduceat(inst, starts)):
+            raise ValueError("A one-minute bar has conflicting instrument IDs at the same timestamp")
         columns = [column[order] for column in columns]
         last = np.ones(ts.size, bool)
         last[:-1] = ts[1:] != ts[:-1]
@@ -146,9 +150,12 @@ def bars_from_trades(ts_ns: object, price: object, size: object, instrument_id: 
     minute = ts // MINUTE_NS * MINUTE_NS
     starts = np.flatnonzero(np.r_[True, minute[1:] != minute[:-1]])
     ends = np.r_[starts[1:], ts.size] - 1
+    codes = inst[ends].copy()
+    conflicting = np.minimum.reduceat(inst, starts) != np.maximum.reduceat(inst, starts)
+    codes[conflicting] = AMBIGUOUS_CONTRACT
     return MinuteBars(
         minute[starts], px[starts], np.maximum.reduceat(px, starts), np.minimum.reduceat(px, starts),
-        px[ends], np.add.reduceat(qty, starts), inst[ends])
+        px[ends], np.add.reduceat(qty, starts), codes)
 
 
 # --- the store -------------------------------------------------------------------------------
@@ -156,14 +163,30 @@ def bars_from_trades(ts_ns: object, price: object, size: object, instrument_id: 
 STORE_COLUMNS = ("ts_ns", "open", "high", "low", "close", "volume", "instrument_id")
 
 
-def read_store(path: Path) -> MinuteBars:
-    """Bars saved by :func:`write_store`, or empty if there is no file."""
+def read_store(path: Path, *, exclude: Iterable[date] = ()) -> MinuteBars:
+    """Load stored bars, excluding reserved session dates at the Parquet reader."""
     if not Path(path).is_file():
         return MinuteBars.empty()
     import pyarrow.parquet as pq
 
-    table = pq.read_table(path, columns=list(STORE_COLUMNS))
-    return MinuteBars.of(*(table.column(name).to_numpy() for name in STORE_COLUMNS))
+    import pyarrow.dataset as ds
+
+    predicate = None
+    for day in sorted(exclude):
+        # The New York regular hours are on the same UTC date in both summer and winter.
+        start = (day - _EPOCH).days * DAY_NS
+        keep = (ds.field("ts_ns") < start) | (ds.field("ts_ns") >= start + DAY_NS)
+        predicate = keep if predicate is None else predicate & keep
+    table = pq.read_table(path, columns=list(STORE_COLUMNS), filters=predicate, use_threads=False)
+    columns = tuple(table.column(name).to_numpy() for name in STORE_COLUMNS)
+    timestamps = columns[0]
+    if not np.issubdtype(timestamps.dtype, np.integer) or not np.issubdtype(columns[-1].dtype, np.integer):
+        raise ValueError("Stored timestamps and contract IDs must be non-null integers")
+    if not all(np.issubdtype(column.dtype, np.number) for column in columns[1:-1]):
+        raise ValueError("Stored prices and volume must be numeric")
+    if np.any(timestamps % MINUTE_NS) or np.any(timestamps[1:] <= timestamps[:-1]):
+        raise ValueError("Stored minute starts must be strictly increasing and aligned to the minute")
+    return MinuteBars(*columns)
 
 
 def write_store(path: Path, bars: MinuteBars) -> Path:
@@ -195,9 +218,7 @@ def _third_friday(year: int, month: int) -> date:
 def front_contract_code(day: date) -> int:
     """``YYYYMM`` of the quarterly equity-index contract that is front on ``day``.
 
-    The front contract rolls to the next quarter on the CME roll date, 8 days before the
-    third-Friday expiry; that is where volume moves, so it is also where a continuous
-    series (``.v.0``) switches.
+    Calendar convention only. Volume-ranked provider series keep their observed IDs.
     """
     year, month = day.year, day.month
     for _ in range(6):
@@ -212,13 +233,12 @@ def front_contract_code(day: date) -> int:
 
 
 def contract_code(name: str, day: date) -> int:
-    """``YYYYMM`` of a contract: read from a name like ``MNQZ6`` / ``NQH7.CME@BMD``, else the front
-    contract of ``day`` (a continuous label such as ``MNQ.v.0`` names no month)."""
+    """Expiry of an explicit contract, or -2 for a continuous or unrecognized name."""
     import re
 
-    match = re.match(r"^M?(?:NQ|ES)([HMUZ])(\d{1,2})(?![0-9])", name.strip().upper())
+    match = re.fullmatch(r"M?(?:NQ|ES)([HMUZ])(\d{1,2})(?:[.@][^\s]*)?", name.strip().upper())
     if not match:
-        return front_contract_code(day)
+        return AMBIGUOUS_CONTRACT
     month = _MONTH_CODES[match.group(1)]
     digits = match.group(2)
     decade = day.year - day.year % (10 ** len(digits))
@@ -226,10 +246,3 @@ def contract_code(name: str, day: date) -> int:
     if year < day.year - 1:
         year += 10 ** len(digits)
     return year * 100 + month
-
-
-def with_front_contracts(session: Session) -> Session:
-    """The session with every present bar labelled by the date's front contract."""
-    code = front_contract_code(session.day)
-    instrument = np.where(session.instrument >= 0, code, -1).astype(np.int64)
-    return Session(session.day, session.open, session.high, session.low, session.close, session.volume, instrument)

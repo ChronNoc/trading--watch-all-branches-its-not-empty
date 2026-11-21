@@ -61,6 +61,7 @@ def _row(day: int, index: int, *, imbalance: float, label: int) -> dict[str, obj
     values["stop_distance"] = "8"
     values["target_distance"] = "12"
     values["label"] = label
+    values["gross_ticks"] = "12" if label else "-8"
     values["timestamp_ns"] = _BASE_NS + day * _DAY_NS + index * 1_000_000
     values["label_resolved_timestamp_ns"] = values["timestamp_ns"]
     return values

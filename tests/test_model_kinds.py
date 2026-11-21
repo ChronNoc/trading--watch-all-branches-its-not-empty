@@ -49,7 +49,7 @@ def test_a_model_kind_is_recorded_on_the_attempt(raw_sessions: Path, tmp_path: P
                                         min_oos_predictions=10_000, target_ticks=6.0, stop_ticks=6.0,
                                         model_kind="random_forest")
     attempt = json.loads(next((models / "attempts").glob("*.json")).read_text(encoding="utf-8"))
-    assert result["status"] == "rejected" and attempt["model_type"] == "random_forest"
+    assert result["status"] == "insufficient_data" and attempt["model_type"] == "random_forest"
 
 
 # --- a dataset is built once per size and reused only when its inputs are identical -----------------

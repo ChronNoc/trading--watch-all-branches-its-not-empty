@@ -69,12 +69,11 @@ def build_service(store: AutonomousStore) -> AutonomousIntelligenceService:
 
 def _candidate(target_ticks: int, stop_ticks: int, *, now_ns: int, software_revision: str,
                model_kind: str = "logistic_regression"):
-    # The logistic wording is kept word for word, so earlier logistic candidates keep their ids.
     model_words = "logistic" if model_kind == "logistic_regression" else MODEL_LABELS[model_kind]
     return propose_candidate(
         kind=CandidateKind.MODEL,
         hypothesis=(
-            f"A {model_words} model on pooled triple-barrier features beats the take-everything "
+            f"A {model_words} model on pooled triple-barrier features beats the always-enter one-position "
             f"baseline out-of-sample at a {target_ticks}-tick target / {stop_ticks}-tick stop."
         ),
         proposer="autonomous-backend",
@@ -86,8 +85,8 @@ def _candidate(target_ticks: int, stop_ticks: int, *, now_ns: int, software_revi
             "target_ticks": target_ticks,
             "stop_ticks": stop_ticks,
         },
-        baseline_id="take-everything-v1",
-        split_policy="walk-forward by futures trading day; final period held out",
+        baseline_id="always-enter-one-position-v2",
+        split_policy="walk-forward by futures trading day with purged unresolved labels",
         seed=7,
         preregistered_gates={
             "min_out_of_sample_predictions": 50,
@@ -234,8 +233,13 @@ def default_offline_trainer(
         try:
             result = build_validated_challenger(
                 Path(raw_root), Path(models_root), config=config, model_version="0.1.0",
-                target_ticks=target, stop_ticks=stop, min_oos_predictions=1, progress=progress,
+                target_ticks=target, stop_ticks=stop, min_oos_predictions=50, progress=progress,
                 model_kind=model_kind)
+            revision = getattr(candidate, "software_revision", "")
+            candidate_id = getattr(candidate, "candidate_id", "")
+            if revision and candidate_id:
+                from app.research.model_evidence import record_attempt
+                record_attempt(Path(models_root), revision, candidate_id, model_kind, target, stop, result)
         except Exception as error:
             if progress is not None:
                 progress.end_candidate(f"failed ({type(error).__name__})")
@@ -243,8 +247,10 @@ def default_offline_trainer(
         validation = result["validation"]
         if progress is not None:
             progress.end_candidate(
-                f"{'beats' if validation['beats_baseline'] else 'does not beat'} take-everything after costs "
-                f"({int(validation['oos_predictions'])} out-of-sample trades)")
+                (f"{'beats' if validation['beats_baseline'] else 'does not beat'} the one-position baseline "
+                 f"after costs ({int(validation['taken_trades'])} trades, {int(validation['evaluated_days'])} test days)")
+                if validation.get("validation_state") != "INSUFFICIENT_DATA" and validation["oos_predictions"]
+                else "insufficient out-of-sample data")
         expectancy = float(validation["expectancy_ticks"])
         baseline = float(validation["baseline_expectancy_ticks"])
         # OFFLINE_TRAINED only requires that a model was trained and produced
@@ -264,7 +270,7 @@ def default_offline_trainer(
             # Consistency across independent OOS days - read by STABILITY_VALIDATED.
             "stable_fold_fraction": float(validation.get("stable_fold_fraction", 0.0)),
             # Base cost the expectancy already nets - COST_VALIDATED stresses beyond it.
-            "cost_ticks": float(validation.get("cost_ticks", 2.0)),
+            "cost_ticks": float(validation.get("cost_ticks", 4.48)),
         }
 
     return trainer
@@ -275,7 +281,7 @@ def advance_offline_training(
     *,
     trainer,
     now_ns: int,
-    min_oos_predictions: int = 1,
+    min_oos_predictions: int = 50,
     limit: int | None = None,
     owner: str = "autonomous-backend",
     software_revision: str | None = None,
@@ -772,9 +778,12 @@ def run_autonomous_cycle(
                           and next_gate(record) is CandidateState.OFFLINE_TRAINED
                           and (train_revision is None or record.software_revision == train_revision))
             progress.plan(min(waiting, train_limit) if train_limit is not None else waiting)
-        trained = advance_offline_training(
-            store, trainer=default_offline_trainer(raw_root, models_root, progress=progress),
-            now_ns=now_ns, limit=train_limit, software_revision=train_revision)
+        from app.runtime.heavy_work import heavy_work
+
+        with heavy_work(Path(raw_root)):
+            trained = advance_offline_training(
+                store, trainer=default_offline_trainer(raw_root, models_root, progress=progress),
+                now_ns=now_ns, limit=train_limit, software_revision=train_revision)
         if progress is not None:
             progress.finish(f"{trained} model(s) trained with enough out-of-sample trades")
     # Walk-forward and stability validation only read carried-forward metrics (no

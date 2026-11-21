@@ -16,10 +16,9 @@ import sys
 import threading
 import time
 
-# At most ten one-thread research processes.  On the target 16-logical-CPU PC
-# this is about 63%, raised on the user's request 2026-11-14 for speed.  Lower it first if the PC shuts down under load.
-BACKGROUND_MAX_WORKERS = 10
-BACKGROUND_CPU_PERCENT = 70
+# All offline workflows share one slot and one compute thread.
+BACKGROUND_MAX_WORKERS = 1
+BACKGROUND_CPU_PERCENT = 60
 # Compute threads per background process (numeric libraries and Arrow would otherwise start one
 # per logical CPU in EVERY process).
 BACKGROUND_THREADS = 1
@@ -28,6 +27,7 @@ _THREAD_VARIABLES = (
     "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS",
 )
 _BELOW_NORMAL_PRIORITY_CLASS = 0x00004000   # Windows SetPriorityClass
+_cpu_job: int | None = None
 
 
 def background_worker_cap(cpu_count: int | None) -> int:
@@ -65,7 +65,37 @@ def apply_background_limits(threads: int = BACKGROUND_THREADS, *, lower_priority
         pass
     if lower_priority and _lower_priority():
         applied.append("below-normal priority")
+    if lower_priority and sys.platform == "win32" and _limit_windows_cpu():
+        applied.append(f"Windows CPU cap {BACKGROUND_CPU_PERCENT}%")
     return applied
+
+
+def _limit_windows_cpu() -> bool:
+    """Apply the Windows scheduler's aggregate hard cap to this dedicated process and its children."""
+    global _cpu_job
+    if _cpu_job is not None:
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        return False
+    # JobObjectCpuRateControlInformation, ENABLE | HARD_CAP; CpuRate is hundredths of a percent.
+    info = (wintypes.DWORD * 2)(0x1 | 0x4, BACKGROUND_CPU_PERCENT * 100)
+    if not (kernel.SetInformationJobObject(job, 15, ctypes.byref(info), ctypes.sizeof(info))
+            and kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess())):
+        kernel.CloseHandle(job)
+        return False
+    _cpu_job = job
+    return True
 
 
 def _lower_priority() -> bool:
@@ -108,6 +138,18 @@ def exit_with_parent() -> None:
     on; on 2026-11-14 five such workers were found beside a restarted pipeline. A worker only
     computes and writes its results through atomic replaces, so ending it at any moment is safe.
     """
+    import multiprocessing
+    from multiprocessing.connection import wait
+
+    spawning_parent = multiprocessing.parent_process()
+    if spawning_parent is not None:
+        def watch() -> None:
+            # The process sentinel identifies the real parent even behind a Windows venv launcher.
+            wait([spawning_parent.sentinel])
+            os._exit(1)
+
+        threading.Thread(target=watch, name="exit-with-parent", daemon=True).start()
+        return
     parent = os.getppid()
     threading.Thread(target=_wait_for_parent_exit, args=(parent,), name="exit-with-parent", daemon=True).start()
 

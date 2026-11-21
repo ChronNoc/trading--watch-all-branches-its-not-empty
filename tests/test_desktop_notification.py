@@ -16,4 +16,4 @@ def test_the_pipeline_itself_announces_that_it_finished() -> None:
 
     from app.research import import_pipeline
 
-    assert "notify_pipeline_finished(" in inspect.getsource(import_pipeline.run_import_pipeline)
+    assert "notify_pipeline_finished(" in inspect.getsource(import_pipeline._process_imported_sessions)

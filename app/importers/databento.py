@@ -243,15 +243,9 @@ def _day_of(value: str, pretty: bool) -> str:
 
 
 def file_fingerprint(path: Path) -> str:
-    """A fast identity for a file: its size plus its first and last megabyte."""
-    size = path.stat().st_size
-    digest = hashlib.sha256(str(size).encode())
+    """SHA-256 of the complete source, including the middle of long compressed downloads."""
     with path.open("rb") as handle:
-        digest.update(handle.read(1 << 20))
-        if size > (2 << 20):
-            handle.seek(size - (1 << 20))
-            digest.update(handle.read(1 << 20))
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 # --- dropped files, folders and zips -------------------------------------------------------
@@ -335,7 +329,7 @@ def _open_reader(info: FileInfo, columns: list[str], block_bytes: int):
     stream = pa.input_stream(str(info.path), compression="detect")
     return pacsv.open_csv(
         stream,
-        read_options=pacsv.ReadOptions(block_size=block_bytes),
+        read_options=pacsv.ReadOptions(block_size=block_bytes, use_threads=False),
         convert_options=pacsv.ConvertOptions(
             include_columns=columns, column_types=types,
             null_values=["", "null", "NULL", "nan", "NaN"], strings_can_be_null=True,
@@ -431,12 +425,21 @@ def _survey(
     groups: dict[tuple[int, int], _Group] = {}
     total_rows = 0
     carry = -1
+    paid_bounds = _paid_delivery_bounds(info.path, options.out_root)
     for batch in _open_reader(info, columns, options.block_bytes):
         _check_cancel(cancel)
         n = batch.num_rows
         if n == 0:
             continue
         raw_ts = _clock_ns(batch, info)
+        if paid_bounds is not None:
+            if np.any(raw_ts < paid_bounds[0]) or np.any(raw_ts >= paid_bounds[1]):
+                raise ValueError(f"{info.path.name} contains timestamps outside its paid UTC date or hours.")
+            if not info.has_symbol or any(
+                not re.fullmatch(r"MNQ(?:\.v\.0|[FGHJKMNQUVXZ][0-9]{1,4})", str(name), re.IGNORECASE)
+                for name in batch.column("symbol").unique().to_pylist()
+            ):
+                raise ValueError(f"{info.path.name} contains an unexpected or missing MNQ product.")
         days, carry = _effective_days(raw_ts, carry)
         ids = _ints(batch.column("instrument_id"), 0) if info.has_instrument_id else np.zeros(n, np.int64)
         key = (days << 32) | (ids & 0xFFFFFFFF)
@@ -470,6 +473,37 @@ def _survey(
         if progress is not None:
             progress(ProgressEvent("scanning", total_rows, 0, f"Scanning: {total_rows:,} rows so far"))
     return groups, total_rows
+
+
+def _paid_delivery_day(path: Path, out_root: Path) -> int | None:
+    from app.importers.databento_download import download_folder
+
+    if path.resolve().parent.parent != download_folder(out_root).resolve():
+        return None
+    match = re.fullmatch(r"glbx-mdp3-(\d{8})\.mbp-10\.csv\.zst", path.name)
+    if not match:
+        raise ValueError(f"Unexpected paid MBP-10 delivery name {path.name}.")
+    stamp = datetime.strptime(match[1], "%Y%m%d").replace(tzinfo=UTC)
+    return int(stamp.timestamp()) // 86_400
+
+
+def _paid_delivery_bounds(path: Path, out_root: Path) -> tuple[int, int] | None:
+    from app.importers.databento_download import receipt_path
+    from app.importers.databento_api import CONTINUOUS_SYMBOL, DATASET, SCHEMA
+
+    day = _paid_delivery_day(path, out_root)
+    if day is None:
+        return None
+    receipt = json.loads(receipt_path(path).read_text(encoding="utf-8"))
+    request = receipt["request"]
+    if (receipt.get("filename") != path.name or receipt.get("job") != path.parent.name
+            or request.get("symbols") != CONTINUOUS_SYMBOL or request.get("dataset") != DATASET
+            or request.get("schema") != SCHEMA or receipt.get("size") != path.stat().st_size):
+        raise ValueError(f"Paid delivery metadata does not match {path.name}.")
+    start, end = (int(datetime.fromisoformat(request[k]).replace(tzinfo=UTC).timestamp()) * NS for k in ("start", "end"))
+    if not day * DAY_NS <= start < end <= (day + 1) * DAY_NS:
+        raise ValueError(f"Paid delivery receipt is outside the expected UTC date for {path.name}.")
+    return start, end
 
 
 def _is_spread_symbol(symbol: str) -> bool:
@@ -933,7 +967,34 @@ def import_mbp_file(
     ``on_result`` is called with each result as soon as it exists, so a screen can fill in
     day by day. Days that finished before a cancel or a failure stay imported.
     """
-    options = options or ImportOptions()
+    return _with_import_slot([path], options or ImportOptions(), progress, cancel, on_result, single=True)
+
+
+def _with_import_slot(
+    paths: Iterable[Path], options: ImportOptions, progress: Callable[[ProgressEvent], None] | None,
+    cancel: Callable[[], bool] | None, on_result: Callable[[ImportResult], None] | None, *, single: bool = False,
+) -> list[ImportResult]:
+    from app.runtime.heavy_work import heavy_work
+
+    def waiting() -> None:
+        if progress:
+            progress(ProgressEvent("queued", message="Waiting for the offline worker before importing files"))
+
+    with heavy_work(options.out_root, cancelled=cancel, on_wait=waiting) as acquired:
+        if not acquired:
+            result = ImportResult("cancelled", Path("."), "Stopped while waiting for the offline worker.")
+            if on_result:
+                on_result(result)
+            return [result]
+        if single:
+            return _import_file(next(iter(paths)), options, progress, cancel, on_result)
+        return _import_many(paths, options, progress, cancel, on_result)
+
+
+def _import_file(
+    path: Path, options: ImportOptions, progress: Callable[[ProgressEvent], None] | None,
+    cancel: Callable[[], bool] | None, on_result: Callable[[ImportResult], None] | None,
+) -> list[ImportResult]:
     run = _Run(Path(path), options, progress, cancel, on_result)
     try:
         run.execute()
@@ -983,6 +1044,14 @@ class _Run:
             self.emit(ImportResult(status, self.path, f"{self.path.name} was not imported. {reason}"))
             return
         self.fingerprint = file_fingerprint(self.path)
+        if _paid_delivery_day(self.path, self.options.out_root) is not None:
+            from app.importers.databento_download import receipt_path
+
+            receipt = json.loads(receipt_path(self.path).read_text(encoding="utf-8"))
+            if self.fingerprint != receipt.get("sha256"):
+                raise ValueError(f"Paid file checksum mismatch for {self.path.name}. Its staged source is kept.")
+            if self.info.levels != 10:
+                raise ValueError(f"Paid file {self.path.name} is missing requested MBP-10 levels.")
         groups, total_rows = _survey(self.info, self.options, self._relay, self._cancel)
         if not groups:
             self.emit(ImportResult("refused", self.path, f"{self.path.name} has no rows to import."))
@@ -1019,7 +1088,7 @@ class _Run:
             return _DayPlan(day, label, chosen, why, others, "refused", f"{label}: nothing imported. {refusal}")
         symbol = chosen.symbol or self.options.symbol_family
         first, last = chosen.first_ts or 0, chosen.last_ts
-        key = f"{symbol}|{first}|{chosen.rows}|{chosen.trades}"
+        key = f"{self.fingerprint}|{symbol}|{first}|{chosen.rows}|{chosen.trades}"
         twin = self.index.same_content(key) or self.index.overlapping(label, first, last)
         if twin is not None:
             if twin.content_key == key:
@@ -1029,6 +1098,9 @@ class _Run:
                     f"{label}: overlaps {twin.session_id}, which is already imported. "
                     "Skipped so the same trades are not counted twice."
                 )
+                if _paid_delivery_day(self.path, self.options.out_root) is not None:
+                    return _DayPlan(day, label, chosen, why, others, "refused",
+                                    message + " The paid source is kept for reconciliation.", twin.session_id, symbol, key)
             return _DayPlan(day, label, chosen, why, others, "duplicate", message, twin.session_id, symbol, key)
         return _DayPlan(day, label, chosen, why, others, "convert", "", "", symbol, key)
 
@@ -1245,6 +1317,7 @@ def _manifest(
             "schema": f"mbp-{converter.levels}",
             "file": run.path.name,
             "file_fingerprint": run.fingerprint,
+            "file_sha256": run.fingerprint,
             "content_key": plan.content_key,
             "first_ts_ns": c.first_raw,
             "last_ts_ns": c.last_raw,
@@ -1315,7 +1388,13 @@ def import_many(
     on_result: Callable[[ImportResult], None] | None = None,
 ) -> list[ImportResult]:
     """Import whatever was dropped: files, folders and zips. Returns every result, in order."""
-    options = options or ImportOptions()
+    return _with_import_slot(paths, options or ImportOptions(), progress, cancel, on_result)
+
+
+def _import_many(
+    paths: Iterable[Path], options: ImportOptions, progress: Callable[[ProgressEvent], None] | None,
+    cancel: Callable[[], bool] | None, on_result: Callable[[ImportResult], None] | None,
+) -> list[ImportResult]:
     results: list[ImportResult] = []
 
     def emit(result: ImportResult) -> None:

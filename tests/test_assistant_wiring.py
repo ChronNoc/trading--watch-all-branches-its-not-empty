@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -25,7 +25,7 @@ def _finalized_session(raw_root: Path) -> None:
                     "previous_size": "0", "new_size": str(i % 40 + 1)})
         rec.record({"timestamp_ns": base + i * 1_000_000 + 1, "price": f"{price:.2f}", "size": "1",
                     "aggressor_side": "buy" if i % 2 else "sell", "instrument": "MNQ", "sequence_id": i + 1})
-    rec.finalize(clean_shutdown=True)
+    rec.finalize(clean_shutdown=True, ended_at_utc=rec.session_start_utc + timedelta(minutes=15))
 
 
 def test_schedule_auto_build_builds_finalized_session(tmp_path: Path) -> None:

@@ -8,9 +8,10 @@ job is downloaded later without paying again; a later purchase buys only the day
 from __future__ import annotations
 
 import os
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal as D
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pytest
@@ -25,6 +26,7 @@ from app.importers.databento_bars import (
     store_path,
 )
 from app.research.slow_rules.bars import read_store
+from app.research.slow_rules.calendar import expected_minutes
 
 LAST = date(2026, 11, 13)
 PRICES = {"NQ.v.0": D("21.40"), "ES.v.0": D("19.10")}
@@ -56,6 +58,8 @@ class FakeBars:
         self.priced: list[object] = []
         self.jobs: dict[str, object] = {}
         self.prices = dict(PRICES)
+        self.omit_dates: set[date] = set()
+        self.override_symbol: str | None = None
 
     def get_cost(self, request):  # noqa: ANN001, ANN201
         self.priced.append(request)
@@ -80,18 +84,27 @@ class FakeBars:
     def download(self, remote, destination, *, progress=None, cancel=None):  # noqa: ANN001, ANN201
         job = destination.parent.name
         request = self.jobs[job]
-        start = datetime.combine(request.start, datetime.min.time(), tzinfo=UTC) + timedelta(hours=14, minutes=30)
+        pieces: list[bytes] = []
+        for i in range((request.end - request.start).days):
+            day = request.start + timedelta(days=i)
+            count = expected_minutes(day)
+            if count and day not in self.omit_dates:
+                start = datetime.combine(day, time(9, 30), ZoneInfo("America/New_York")).astimezone(UTC)
+                piece = _csv(self.override_symbol or request.symbol, start, count)
+                pieces.append(piece if not pieces else piece.split(b"\n", 1)[1])
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(_zst(self.scratch / f"{job}.tmp.zst", _csv(request.symbol, start, 5)))
+        destination.write_bytes(_zst(self.scratch / f"{job}.tmp.zst", b"".join(pieces)))
         return destination
 
 
 @pytest.fixture(autouse=True)
 def _fixed_day(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bars_module, "latest_available_day", lambda now=None: LAST)
+    monkeypatch.setattr(bars_module.prereg, "DATA_START", LAST - timedelta(days=2))
 
 
-def test_a_price_check_prices_both_symbols_from_2010_and_buys_nothing(tmp_path: Path) -> None:
+def test_a_price_check_prices_both_symbols_from_2010_and_buys_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bars_module.prereg, "DATA_START", date(2010, 6, 6))
     fake = FakeBars(tmp_path)
     plan = plan_bars(fake, tmp_path / "data" / "raw")
     assert [run.symbol for run in plan.runs] == ["NQ.v.0", "ES.v.0"]
@@ -119,15 +132,16 @@ def test_a_purchase_stores_the_bars_and_the_next_one_buys_only_new_days(tmp_path
     bar_root = raw.parent / "bars" / "ohlcv-1m"
     for symbol in ("NQ.v.0", "ES.v.0"):
         stored = read_store(store_path(bar_root, symbol))
-        assert len(stored) == 5 and stored.close[0] == pytest.approx(20000.0)
+        assert len(stored) == 3 * 390 and stored.close[0] == pytest.approx(20000.0)
         assert int(stored.instrument_id[0]) == 4242
-    assert all(entry["imported"] for entry in read_bars_ledger(raw))
+    assert all(entry["imported"] and entry["coverage_days"] == 3 and len(entry["files"][0]["sha256"]) == 64
+               for entry in read_bars_ledger(raw))
     from app.importers.databento_download import download_folder
 
     bars_folder = download_folder(raw) / "bars"
     assert bars_folder.is_dir() and not list(bars_folder.rglob("*.csv.zst"))      # deleted once stored
     again = plan_bars(fake, raw)
-    assert all(run.start == date(2010, 6, 7) for run in again.runs)       # the day after the stored bars
+    assert again.nothing_to_do
 
 
 def test_a_paid_job_is_downloaded_later_without_paying_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -138,11 +152,11 @@ def test_a_paid_job_is_downloaded_later_without_paying_again(tmp_path: Path, mon
     def stalled(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         return [], ["Databento is still preparing it."], []
 
+    fetch = bars_module._fetch_as_ready
     monkeypatch.setattr(bars_module, "_fetch_as_ready", stalled)
     with pytest.raises(DatabentoError, match="without paying again"):
         buy_bars(fake, plan, raw, confirmed_cost=plan.total_cost, sleep=lambda _s: None)
-    monkeypatch.undo()
-    monkeypatch.setattr(bars_module, "latest_available_day", lambda now=None: LAST)
+    monkeypatch.setattr(bars_module, "_fetch_as_ready", fetch)
     later = plan_bars(fake, raw)
     assert later.total_cost == D("0") and all(run.job for run in later.runs)
     buy_bars(fake, later, raw, confirmed_cost=D("0"), sleep=lambda _s: None)
@@ -157,6 +171,77 @@ def test_a_contract_symbol_in_the_file_finds_its_store(tmp_path: Path) -> None:
     lines = import_bar_files([path, other], tmp_path / "bars")
     assert any(line.startswith("NQ.v.0: 3 new bars") for line in lines)
     assert any("mnq.csv: not imported" in line for line in lines)
+
+
+def test_interior_hole_keeps_staging_and_reuses_paid_jobs(tmp_path: Path) -> None:
+    fake = FakeBars(tmp_path)
+    raw = tmp_path / "data" / "raw"
+    fake.omit_dates.add(LAST - timedelta(days=1))
+    plan = plan_bars(fake, raw)
+    with pytest.raises(DatabentoError, match="missing or incomplete scheduled sessions"):
+        buy_bars(fake, plan, raw, confirmed_cost=plan.total_cost, sleep=lambda _: None)
+    assert all(not entry["imported"] for entry in read_bars_ledger(raw))
+    assert len(list((raw.parent / ".databento_downloads" / "bars").rglob("*.csv.zst"))) == 2
+    assert not list((raw.parent / "bars" / "ohlcv-1m").glob("*.parquet"))
+    fake.omit_dates.clear()
+    resumed = plan_bars(fake, raw)
+    assert resumed.total_cost == 0 and len(resumed.paid) == 2
+    buy_bars(fake, resumed, raw, confirmed_cost=D("0"), sleep=lambda _: None)
+    assert len(fake.submitted) == 2 and plan_bars(fake, raw).nothing_to_do
+
+
+def test_manual_history_with_interior_hole_quotes_only_that_day(tmp_path: Path) -> None:
+    fake = FakeBars(tmp_path)
+    raw = tmp_path / "data" / "raw"
+    for day in (LAST - timedelta(days=2), LAST):
+        path = tmp_path / f"{day}.csv"
+        start = datetime.combine(day, time(9, 30), ZoneInfo("America/New_York")).astimezone(UTC)
+        path.write_bytes(_csv("NQZ6", start, expected_minutes(day)))
+        import_bar_files([path], bars_module.bar_root_for(raw))
+    plan = plan_bars(fake, raw)
+    assert [(run.start, run.end) for run in plan.runs if run.symbol == "NQ.v.0"] == [(LAST - timedelta(days=1), LAST)]
+
+
+def test_legacy_local_fragments_without_a_job_are_flagged_and_excluded_from_purchase(tmp_path: Path) -> None:
+    from app.gui.databento_import_window import _bars_plan_text
+
+    fake, raw = FakeBars(tmp_path), tmp_path / "data" / "raw"
+    path = tmp_path / "fragment.csv"
+    start = datetime.combine(LAST, time(9, 30), ZoneInfo("America/New_York")).astimezone(UTC)
+    path.write_bytes(_csv("NQZ6", start, 2))
+    import_bar_files([path], bars_module.bar_root_for(raw))
+    plan = plan_bars(fake, raw)
+    assert "partial local session" in _bars_plan_text(plan)
+    assert all(not run.start <= LAST < run.end for run in plan.runs if run.symbol == "NQ.v.0")
+
+
+def test_unexpected_paid_product_keeps_staging_and_leaves_nq_unpublished(tmp_path: Path) -> None:
+    fake = FakeBars(tmp_path)
+    fake.override_symbol = "ESZ6"
+    raw = tmp_path / "data" / "raw"
+    plan = plan_bars(fake, raw)
+    with pytest.raises(DatabentoError, match="expected only NQ"):
+        buy_bars(fake, plan, raw, confirmed_cost=plan.total_cost, sleep=lambda _: None)
+    assert not store_path(bars_module.bar_root_for(raw), "NQ.v.0").exists()
+    assert [entry["imported"] for entry in read_bars_ledger(raw)] == [False, True]
+
+
+def test_mixed_product_manual_file_cannot_enter_a_store(tmp_path: Path) -> None:
+    day = datetime(2025, 7, 21, 14, tzinfo=UTC)
+    path = tmp_path / "mixed.csv"
+    path.write_bytes(_csv("NQZ5", day, 1) + _csv("ESZ5", day + timedelta(minutes=1), 1).split(b"\n", 1)[1])
+    assert "not imported" in import_bar_files([path], tmp_path / "bars", symbol="NQ.v.0")[0]
+    assert not list((tmp_path / "bars").glob("*.parquet"))
+
+
+def test_confirming_a_stale_bars_quote_cannot_submit_again(tmp_path: Path) -> None:
+    fake = FakeBars(tmp_path)
+    raw = tmp_path / "data" / "raw"
+    first, second = plan_bars(fake, raw), plan_bars(fake, raw)
+    buy_bars(fake, first, raw, confirmed_cost=first.total_cost, sleep=lambda _: None)
+    with pytest.raises(DatabentoError, match="changed after the quote"):
+        buy_bars(fake, second, raw, confirmed_cost=second.total_cost, sleep=lambda _: None)
+    assert len(fake.submitted) == 2
 
 
 # --- the window ------------------------------------------------------------------------------
@@ -252,7 +337,7 @@ def test_an_official_verdict_marks_only_the_passed_rules_approved() -> None:
     assert "R1b passed" in view.headline
     approved = {row.rule: row.paper for row in view.rows}
     assert approved["R1b"] == "approved" and approved["R1"] == "watch only"
-    assert {row.rule: row.verdict for row in view.rows}["R1"] == "FAIL"
+    assert {row.rule: row.verdict for row in view.rows}["R1"] == "NOT TESTED"  # legacy file lacks a per-rule result
 
 
 def test_the_reader_rebuilds_only_when_a_file_changes(tmp_path: Path) -> None:
@@ -283,7 +368,7 @@ def test_a_key_change_drops_a_checked_bars_price(qtbot, tmp_path: Path,  # noqa:
     assert page.price_line.text() == "Check the price to see what this would cost."
 
 
-def test_an_empty_bars_delivery_says_no_data_not_finished(qtbot, tmp_path: Path,  # noqa: ANN001
+def test_an_empty_paid_bars_delivery_explains_the_failed_job(qtbot, tmp_path: Path,  # noqa: ANN001
                                                          monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeBars(tmp_path)
     fake.list_files = lambda job: [RemoteFile("metadata.json", 10, "https://hist.databento.com/download/m")]
@@ -295,4 +380,4 @@ def test_an_empty_bars_delivery_says_no_data_not_finished(qtbot, tmp_path: Path,
     page.confirm_purchase = lambda title, question: True
     page.buy()
     qtbot.waitUntil(lambda: not page.running, timeout=30_000)
-    assert page.state_badge.text() == "NO DATA" and "no new bars" in page.status_line.text()
+    assert page.state_badge.text() == "NOT DOWNLOADED" and "delivered no bar files" in page.status_line.text()

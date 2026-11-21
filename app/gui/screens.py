@@ -557,7 +557,7 @@ class ResearchHealthScreen(DashboardScreen):
 
 
 # Training run state -> badge text and the theme's semantic state (states shared with the header).
-_TRAINING_BADGES = {state: (state.upper(), BADGE_STATES[state]) for state in ("running", "finished", "stopped", "failed")}
+_TRAINING_BADGES = {state: (state.upper(), badge) for state, badge in BADGE_STATES.items()}
 
 
 class RiskLucidScreen(DashboardScreen):

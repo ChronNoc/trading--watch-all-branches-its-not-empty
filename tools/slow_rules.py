@@ -42,6 +42,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.files:
         parser.error("import-bars needs at least one file")
+    from app.runtime.background_limits import apply_background_limits
+
+    apply_background_limits()
     for line in import_bar_files(args.files, Paths(args.raw_root).bar_root):
         print(line)
     return 0

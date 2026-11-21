@@ -152,6 +152,8 @@ class AcceptedSetup:
     net_pnl_per_contract: Decimal
     r_multiple: Decimal
     outcome: str
+    entry_ts_ns: int | None = None
+    exit_ts_ns: int | None = None
 
     def setup_identity(
         self,
@@ -404,6 +406,8 @@ def _accepted_setups(result: BuildResult, candidate: CandidateConfig) -> list[Ac
                 net_pnl_per_contract=episode.net_pnl_per_contract,
                 r_multiple=episode.r_multiple,
                 outcome=episode.outcome,
+                entry_ts_ns=episode.entry_ts_ns,
+                exit_ts_ns=episode.exit_ts_ns,
             ),
         )
     return setups

@@ -8,7 +8,7 @@ edge, trading performance, or profitability.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -64,6 +64,7 @@ def _record_synthetic_training_session(raw_root: Path, day: int) -> None:
     )
     base_ns = int(start.timestamp() * SEC)
     sequence = 1
+    trade_sequence = 0
 
     def depth(timestamp_ns: int, side: str, price: str, previous: str, new: str) -> None:
         nonlocal sequence
@@ -82,8 +83,9 @@ def _record_synthetic_training_session(raw_root: Path, day: int) -> None:
         )
 
     def trade(timestamp_ns: int, price: str, aggressor_side: str) -> None:
-        nonlocal sequence
+        nonlocal sequence, trade_sequence
         sequence += 1
+        trade_sequence += 1
         recorder.record(
             {
                 "type": "trade",
@@ -92,7 +94,7 @@ def _record_synthetic_training_session(raw_root: Path, day: int) -> None:
                 "size": "1",
                 "aggressor_side": aggressor_side,
                 "instrument": "MNQ",
-                "sequence_id": sequence,
+                "sequence_id": trade_sequence,
                 "stream_sequence": sequence,
             }
         )
@@ -111,7 +113,7 @@ def _record_synthetic_training_session(raw_root: Path, day: int) -> None:
         trade(timestamp_ns, "100.125", side)
         trade(timestamp_ns + 1, "100.625" if upward_move else "99.625", side)
 
-    recorder.finalize(clean_shutdown=True)
+    recorder.finalize(clean_shutdown=True, ended_at_utc=recorder.session_start_utc + timedelta(minutes=15))
 
 
 def _training_config() -> SessionTrainingConfig:

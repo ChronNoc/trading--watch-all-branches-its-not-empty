@@ -568,4 +568,4 @@ def test_config_reader_training_defaults_false(tmp_path: Path) -> None:
 def test_backend_wires_the_opt_in_training_flag() -> None:
     source = Path("tools/start_backend.py").read_text(encoding="utf-8")
     assert "read_autonomous_training_enabled" in source
-    assert "train=_autonomous_train" in source
+    assert "if _autonomous_train:" in source and "ensure_import_pipeline(config.output_root)" in source

@@ -20,13 +20,13 @@ import json
 import os
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Sequence
 
-from app.runtime.background_limits import research_worker_initializer
+from app.research.session_catalog import RESERVED_RESEARCH_DAYS, build_catalog, reserved_session_id
 
 STATE_SCHEMA_VERSION = 2
 # A claim older than this without a matching checkpoint entry is considered
@@ -364,19 +364,22 @@ class ResearchService:
         poll (which was starving the receiver).
         """
         from app.research.build_orchestrator import build_signature
+        from app.research.replay_loader import session_stream_paths
+        from app.runtime.file_identity import change_stamp
 
         try:
             stamp = tuple(
-                (path.name, path.stat().st_size, int(path.stat().st_mtime_ns))
-                for path in sorted(session.session_dir.glob("*.parquet"))
+                (str(path), stat.st_size, stat.st_mtime_ns, stat.st_ino, change_stamp(path, stat))
+                for path in session_stream_paths(session.session_dir)
+                for stat in (path.stat(),)
             )
         except OSError:
             return "unsigned"
         cached = self._signature_cache.get(session.session_id)
-        if cached is not None and cached[0] == stamp:
+        if cached is not None and cached[0] == stamp and all(item[-1] is not None for item in stamp):
             return cached[1]
         try:
-            signature = str(sorted(build_signature(session.session_dir)["source_file_hashes"].items()))
+            signature = "timed-fills-v1:" + str(sorted(build_signature(session.session_dir)["source_file_hashes"].items()))
         except Exception:  # noqa: BLE001 - missing files -> unique-ish fallback
             return "unsigned"
         self._signature_cache[session.session_id] = (stamp, signature)
@@ -392,8 +395,6 @@ class ResearchService:
         Jobs that exhausted their retry budget stay parked (visible in
         job_errors.json) so a poisoned session cannot loop forever.
         """
-        from app.research.session_catalog import build_catalog
-
         exhausted = self._exhausted_retry_keys()
         catalog = build_catalog(self.raw_root)
         # A job whose result file was written is finished even if its checkpoint mark was lost.
@@ -407,13 +408,13 @@ class ResearchService:
                 continue
             if entry.session_id in owned:
                 continue
-            if entry.active or not entry.finalized or not entry.eligible_for_order_flow_replay:
+            if entry.reserved_for_research or entry.active or not entry.finalized or not entry.eligible_for_order_flow_replay:
                 continue
             session = SessionRef(entry.session_id, entry.manifest_path.parent, entry.provenance)
             signature = self._signature_fn(session)
             for candidate in sorted(self.candidates, key=lambda c: (not c.is_canonical, c.config_hash)):
                 job = ResearchJob(entry.session_id, str(session.session_dir), entry.provenance, candidate, signature)
-                if not checkpoint.is_done(job.key) and job.key not in persisted and job.key not in exhausted:
+                if job.key not in persisted and job.key not in exhausted:
                     jobs.append(job)
         return jobs
 
@@ -501,6 +502,19 @@ class ResearchService:
                          throttle_reason=self._throttle_reason(requested, workers))
             return self._cached_aggregate()
 
+        from app.runtime.heavy_work import heavy_work
+
+        with heavy_work(self.raw_root, wait=False) as acquired:
+            if not acquired:
+                self._update(state=STATE_THROTTLED, requested_workers=requested, active_workers=0,
+                             throttle_reason="Waiting for the offline worker")
+                return self._cached_aggregate()
+            return self._run_admitted_batch(requested, workers, use_processes, executor, session_ids, progress)
+
+    def _run_admitted_batch(
+        self, requested: int, workers: int, use_processes: bool, executor: ProcessPoolExecutor | None,
+        session_ids: frozenset[str] | None, progress: object | None,
+    ) -> ResearchResult:
         checkpoint, jobs, claimed = self._claim_pending(session_ids)
         self._update(
             state=STATE_RUNNING, requested_workers=requested, active_workers=0,
@@ -550,64 +564,52 @@ class ResearchService:
             else:
                 failed += 1
 
-        if use_processes and workers > 1:
-            owns = executor is None
-            # Each worker: one compute thread, below-normal priority (the recording comes first).
-            pool = executor or ProcessPoolExecutor(max_workers=workers, initializer=research_worker_initializer)
-            try:
-                futures = {pool.submit(run_research_session_jobs, batch): batch
-                           for batch in session_batches(claimed)}
-                pending = set(futures)
-                while pending:
-                    done, pending = wait(pending, timeout=30.0, return_when=FIRST_COMPLETED)
-                    for future in pending:      # a day of history replays for longer than a claim's lease
-                        self.keep_claims_alive(futures[future])
-                    if not done and progress is not None and hasattr(progress, "heartbeat"):
-                        progress.heartbeat()  # type: ignore[attr-defined]
-                    for future in done:
-                        batch = futures[future]
-                        batch_results = future.result()
-                        for result, job in zip(batch_results, batch):
-                            results.append(result)
-                            self.claims.heartbeat(job.key)
-                            commit(result)
-                            if progress is not None and hasattr(progress, "begin_session"):
-                                progress.begin_session(  # type: ignore[attr-defined]
-                                    f"{job.candidate.label} · {job.session_id}",
-                                    len(results) - 1,
-                                )
-                            if progress is not None and hasattr(progress, "events"):
-                                progress.events(1)  # type: ignore[attr-defined]
-                        aggregate_now = self._aggregate_persisted(checkpoint)
-                        self._update(
-                            canonical_trades=aggregate_now.canonical_trades,
-                            experimental_trades=aggregate_now.experimental_trades,
-                            unique_setups=aggregate_now.unique_underlying_setups,
-                            raw_candidate_trades=aggregate_now.raw_candidate_trades,
-                            duplicate_overlap=aggregate_now.duplicate_overlap,
-                            independent_days=aggregate_now.independent_trading_days,
-                            completed_jobs=completed_before + completed,
-                            failed_jobs=failed_before + failed,
-                            last_checkpoint_keys=len(checkpoint.completed),
-                        )
-                    active = min(execution_workers, len(pending))
-                    remaining_jobs = sum(len(futures[future]) for future in pending)
-                    self._update(
-                        active_workers=active,
-                        queued_jobs=max(0, remaining_jobs - active),
-                        running_jobs=active,
-                    )
-                    # Mid-batch receiver check: new event loss cancels remaining work.
-                    if self._apply_throttle(workers) <= 0:
-                        for future in pending:
-                            if future.cancel():
-                                cancelled.extend(futures[future])
-                        pending = {f for f in pending if not f.cancelled()}
-                        self._update(state=STATE_THROTTLED,
-                                     throttle_reason="Batch interrupted: receiver reported new event loss.")
-            finally:
-                if owns:
-                    pool.shutdown(wait=True, cancel_futures=True)
+        if use_processes:
+            from app.runtime.offline_supervisor import WorkerStalled, supervised_call
+
+            class YieldToReceiver(Exception):
+                """Release this batch for a later cycle."""
+
+            def refresh() -> None:
+                if self._pause_event.is_set() or self._stop_event.is_set() or self._apply_throttle(workers) <= 0:
+                    raise YieldToReceiver
+                if progress is not None and hasattr(progress, "heartbeat"):
+                    progress.heartbeat()  # type: ignore[attr-defined]
+
+            batches = session_batches(claimed)
+            remaining = len(claimed)
+            for index, batch in enumerate(batches):
+                try:
+                    refresh()
+                    if executor is None:
+                        batch_results = supervised_call(run_research_session_jobs, batch, on_tick=refresh)
+                    else:
+                        # Submit only the current session even to a caller-owned multi-worker pool.
+                        batch_results = executor.submit(supervised_call, run_research_session_jobs, batch).result()
+                except YieldToReceiver:
+                    cancelled.extend(job for pending in batches[index:] for job in pending)
+                    break
+                except (RuntimeError, WorkerStalled) as error:
+                    batch_results = tuple(
+                        JobResult(job.key, job.session_id, job.candidate.config_hash, job.candidate.is_canonical,
+                                  (), 0, error=f"{type(error).__name__}: {error}") for job in batch)
+                for result, job in zip(batch_results, batch, strict=True):
+                    results.append(result)
+                    commit(result)
+                    if progress is not None and hasattr(progress, "begin_session"):
+                        progress.begin_session(f"{job.candidate.label} · {job.session_id}", len(results) - 1)
+                    if progress is not None and hasattr(progress, "events"):
+                        progress.events(1)
+                remaining -= len(batch)
+                aggregate_now = self._aggregate_persisted(checkpoint)
+                self._update(
+                    canonical_trades=aggregate_now.canonical_trades, experimental_trades=aggregate_now.experimental_trades,
+                    unique_setups=aggregate_now.unique_underlying_setups, raw_candidate_trades=aggregate_now.raw_candidate_trades,
+                    duplicate_overlap=aggregate_now.duplicate_overlap, independent_days=aggregate_now.independent_trading_days,
+                    completed_jobs=completed_before + completed, failed_jobs=failed_before + failed,
+                    last_checkpoint_keys=len(checkpoint.completed), active_workers=int(remaining > 0),
+                    running_jobs=int(remaining > 0), queued_jobs=max(0, remaining - 1),
+                )
         else:
             for index, job in enumerate(claimed):
                 if self._apply_throttle(workers) <= 0 or self._pause_event.is_set():
@@ -746,6 +748,7 @@ class ResearchService:
         result_dir = self.state_dir / "job_results"
         if not result_dir.is_dir():
             return []
+        reserved_sessions = {entry.session_id for entry in build_catalog(self.raw_root) if entry.reserved_for_research}
         for path in sorted(result_dir.glob("*.json")):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -753,6 +756,14 @@ class ResearchService:
                 self._quarantine(path, "job result unreadable")
                 continue
             if not isinstance(data, dict) or data.get("error"):
+                continue
+            session_id = str(data.get("session_id") or "")
+            if session_id in reserved_sessions or reserved_session_id(session_id):
+                continue
+            if any(str(setup.get("trading_day")) in RESERVED_RESEARCH_DAYS for setup in data.get("setups", ())):
+                # An older result may use an opaque session ID. Its other candidates, including
+                # zero-trade results, must also stay out of the shared session denominator.
+                reserved_sessions.add(session_id)
                 continue
             data = _migrate_job_payload(data)
             setups = tuple(
@@ -764,6 +775,7 @@ class ResearchService:
                     defended_price=Decimal(str(s["defended_price"])),
                     net_pnl_per_contract=Decimal(str(s["net_pnl_per_contract"])),
                     r_multiple=Decimal(str(s["r_multiple"])), outcome=str(s["outcome"]),
+                    entry_ts_ns=s.get("entry_ts_ns"), exit_ts_ns=s.get("exit_ts_ns"),
                 )
                 for s in data.get("setups", [])
             )
@@ -774,7 +786,8 @@ class ResearchService:
             existing = latest.get(pair)
             if existing is None or stamp > (existing[0], existing[1]):
                 latest[pair] = (stamp[0], stamp[1], result)
-        return [item[2] for item in sorted(latest.values(), key=lambda i: i[2].key)]
+        return [item[2] for item in sorted(latest.values(), key=lambda i: i[2].key)
+                if item[2].session_id not in reserved_sessions]
 
     def _aggregate_persisted(self, checkpoint: ResearchCheckpoint) -> ResearchResult:
         """Aggregate over ALL persisted results so totals survive empty cycles."""
@@ -832,6 +845,7 @@ class ResearchService:
                         "decision_ts_ns": s.decision_ts_ns, "defended_price": str(s.defended_price),
                         "net_pnl_per_contract": str(s.net_pnl_per_contract), "r_multiple": str(s.r_multiple),
                         "outcome": s.outcome,
+                        "entry_ts_ns": s.entry_ts_ns, "exit_ts_ns": s.exit_ts_ns,
                     }
                     for s in result.setups
                 ],
@@ -854,6 +868,14 @@ class ResearchService:
         ledger_dir.mkdir(parents=True, exist_ok=True)
         by_hash: dict[str, list[AcceptedSetup]] = {}
         canonical_hash: str | None = None
+        # A previously written ledger may now have zero admissible setups. Recreate the
+        # current grid's existing files even then, so they cannot keep an old balance.
+        for candidate in self.candidates:
+            name = "canonical_candidate_raw" if candidate.is_canonical else candidate.config_hash
+            if (ledger_dir / f"{name}.json").is_file():
+                by_hash[candidate.config_hash] = []
+                if candidate.is_canonical:
+                    canonical_hash = candidate.config_hash
         for result in results:
             if result.error:
                 continue
@@ -895,7 +917,7 @@ class ResearchService:
         """Write the AUTHORITATIVE canonical ledger through the full risk path.
 
         Uses the strict quality-gated real outcomes from ``data/processed`` and
-        the fixed $100k account with every daily lock (max entries, max losses,
+        the selected paper account with every daily lock (max entries, max losses,
         loss budget, one-position, no resets). Every trade carries its simulated
         ORDER/FILL records from the fill engine, so the account consumes actual
         execution records - not bare setup counts.
@@ -935,7 +957,7 @@ class ResearchService:
         payload = {
             "schema_version": STATE_SCHEMA_VERSION,
             "is_canonical": True,
-            "economics": "fixed $100k account, prop-style daily locks, no resets; rows carry simulated order/fill records",
+            "economics": "paper account, prop-style daily locks, no resets; rows carry simulated order/fill records",
             "starting_balance": str(result.starting_balance),
             "ending_balance": str(result.ending_balance),
             "stopped": result.stopped,

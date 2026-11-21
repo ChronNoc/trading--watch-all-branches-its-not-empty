@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from app.research.slow_rules import prereg
-from app.research.slow_rules.bars import RTH_MINUTES, Session
+from app.research.slow_rules.bars import AMBIGUOUS_CONTRACT, RTH_MINUTES, Session
 
 # Minute indexes (0 = the bar starting 09:30).
 T_0935, T_0945, T_1000, T_1145, T_1530, T_1600 = 5, 15, 30, 135, 360, 390
@@ -146,9 +146,12 @@ def rule_r1t(session: Session, context: DayContext) -> list[Trade]:
 # --- R2: 5-minute opening-range breakout --------------------------------------------------------
 
 
-def _scan(session: Session, start: int, direction: int, entry: float, stop: float, target: float) -> tuple[float, int]:
+def _scan(session: Session, start: int, direction: int, stop: float, target: float) -> tuple[float, int] | None:
     """Walk the bars from the entry bar on: stop first (or a gap through it), then the target."""
     for k in range(start, RTH_MINUTES):
+        instrument = session.instrument[k]
+        if instrument == AMBIGUOUS_CONTRACT or (instrument >= 0 and instrument != session.instrument[start]):
+            return None
         if session.instrument[k] < 0:
             continue
         open_, high, low = float(session.open[k]), float(session.high[k]), float(session.low[k])
@@ -163,7 +166,7 @@ def _scan(session: Session, start: int, direction: int, entry: float, stop: floa
             if low <= target:
                 return target, k
     close = day_close(session)
-    return (close.value, close.index) if close is not None else (entry, start)
+    return (close.value, close.index) if close is not None and close.instrument == session.instrument[start] else None
 
 
 def rule_r2(session: Session, context: DayContext) -> list[Trade]:
@@ -171,7 +174,7 @@ def rule_r2(session: Session, context: DayContext) -> list[Trade]:
     last = before(session, T_0935)
     window = slice(0, T_0935)
     present = session.instrument[window] >= 0
-    if first is None or last is None or not present.any():
+    if first is None or last is None or not present.any() or np.any(session.instrument[window] == AMBIGUOUS_CONTRACT):
         return []
     if len(set(session.instrument[window][present].tolist())) != 1:
         return []
@@ -188,10 +191,14 @@ def rule_r2(session: Session, context: DayContext) -> list[Trade]:
     if risk <= 0:
         return []
     target = entry.value + direction * prereg.R2_TARGET_R * risk
-    exit_value, exit_index = _scan(session, entry.index, direction, entry.value, stop, target)
+    exit_ = _scan(session, entry.index, direction, stop, target)
     flipped_stop = entry.value + direction * risk
     flipped_target = entry.value - direction * prereg.R2_TARGET_R * risk
-    flipped_exit, _ = _scan(session, entry.index, -direction, entry.value, flipped_stop, flipped_target)
+    flipped = _scan(session, entry.index, -direction, flipped_stop, flipped_target)
+    if exit_ is None or flipped is None:
+        return []
+    exit_value, exit_index = exit_
+    flipped_exit, _ = flipped
     return [Trade(direction, entry.value, exit_value, flipped_exit, entry.index, exit_index)]
 
 
@@ -229,6 +236,8 @@ def m2_moves(session: Session) -> np.ndarray | None:
     if first is None or first.value <= 0:
         return None
     present = session.instrument >= 0
+    if np.any(session.instrument == AMBIGUOUS_CONTRACT) or np.any(session.instrument[present] != first.instrument):
+        return None
     index = np.where(present, np.arange(RTH_MINUTES), -1)
     np.maximum.accumulate(index, out=index)
     filled = np.where(index >= 0, session.close[np.maximum(index, 0)], np.nan)
@@ -245,12 +254,17 @@ def _vwap(session: Session) -> np.ndarray:
 
 
 def rule_m2(session: Session, context: DayContext) -> list[Trade]:
-    history = context.m2_history[-prereg.M2_HISTORY:]
+    return noise_band_trades(session, context, prereg.M2_HISTORY)
+
+
+def noise_band_trades(session: Session, context: DayContext, lookback: int) -> list[Trade]:
+    """Evaluate the noise bands at a specified prior-session lookback."""
+    history = context.m2_history[-lookback:]
     first, close = day_open(session), day_close(session)
-    if len(history) < prereg.M2_HISTORY or not _one_contract(first, close, context.prev_close):
+    if len(history) < lookback or not _one_contract(first, close, context.prev_close):
         return []
     present = session.instrument[session.instrument >= 0]
-    if len(set(present.tolist())) != 1:
+    if np.any(session.instrument == AMBIGUOUS_CONTRACT) or len(set(present.tolist())) != 1:
         return []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)    # a minute no earlier day reached

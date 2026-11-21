@@ -25,7 +25,7 @@ from typing import Sequence
 
 from app.research.paper_ledger import RealPaperLedgerResult
 from app.research.real_episodes import CompletedRealOutcome
-from app.research.session_catalog import SessionEntry
+from app.research.session_catalog import RESERVED_RESEARCH_DAYS, SessionEntry, reserved_session_id
 
 # Gate status vocabulary. These are ordered from "cannot even start" to "met".
 STATUS_NOT_STARTED = "not_started"
@@ -112,9 +112,15 @@ def compute_progress(
     cfg = config or ProgressConfig()
     gates: list[Gate] = []
 
-    finalized = [e for e in catalog if e.finalized and not e.active]
+    reserved_sessions = {entry.session_id for entry in catalog if entry.reserved_for_research}
+    finalized = [e for e in catalog if e.finalized and not e.active and not e.reserved_for_research]
     eligible = [e for e in finalized if e.eligible_for_order_flow_replay]
-    completed = list(outcomes)
+    completed = [o for o in outcomes if o.session_id not in reserved_sessions
+                 and not reserved_session_id(o.session_id) and o.trading_day not in RESERVED_RESEARCH_DAYS]
+    if len(completed) != len(outcomes):
+        # Removing a trade changes sizing and subsequent account locks. A caller's old ledger
+        # cannot certify the account gates once the underlying sample has changed.
+        ledger = None
     independent_days = sorted({o.trading_day for o in completed})
     have_sample = len(completed) >= cfg.min_completed_setups
 
@@ -643,7 +649,8 @@ def load_progress(
     from app.research.session_catalog import build_catalog
 
     catalog = build_catalog(raw_root)
-    outcomes = load_completed_real_outcomes(processed_root)
+    reserved_sessions = frozenset(entry.session_id for entry in catalog if entry.reserved_for_research)
+    outcomes = load_completed_real_outcomes(processed_root, reserved_sessions=reserved_sessions)
     ledger = run_real_paper_ledger(outcomes) if outcomes else None
     return compute_progress(catalog, outcomes, ledger, config)
 

@@ -130,7 +130,7 @@ def test_one_request_replays_everything_side_by_side_and_repeating_it_does_nothi
     session_id = _imported_session(raw, 15)
     data = raw.parent
     monkeypatch.setattr(pipeline, "training_grid_configs", lambda: (_config(),))
-    monkeypatch.setattr(pipeline, "_run_model_step", lambda *args: {"offline_trained": 0})
+    monkeypatch.setattr(pipeline, "_run_model_step", lambda *args: ({"offline_trained": 0}, [], "test-revision"))
 
     first = pipeline.run_import_pipeline(raw, [session_id], allow_training=True)
 
@@ -235,7 +235,7 @@ def test_a_session_whose_replay_failed_is_recorded_and_models_are_not_trained_wi
 
     trained: list[object] = []
     monkeypatch.setattr(pipeline, "_run_replay_step", failing_replay)
-    monkeypatch.setattr(pipeline, "_run_model_step", lambda *args: trained.append(args) or {})
+    monkeypatch.setattr(pipeline, "_run_model_step", lambda *args: trained.append(args) or ({}, [], "test-revision"))
 
     for attempt in (1, 2):
         result = pipeline.run_import_pipeline(raw, [session_id], allow_training=True)
@@ -297,7 +297,7 @@ def test_a_session_not_asked_for_is_read_once_for_its_rows_and_then_left_alone(
     imported = _imported_session(raw, 15)
     live = _session(raw, 16).name                     # trainable, recorded live, never requested
     monkeypatch.setattr(pipeline, "training_grid_configs", lambda: (_config(),))
-    monkeypatch.setattr(pipeline, "_run_model_step", lambda *args: {"offline_trained": 0})
+    monkeypatch.setattr(pipeline, "_run_model_step", lambda *args: ({"offline_trained": 0}, [], "test-revision"))
     mirror = raw.parent / "reports" / "import_pipeline" / "current.md"
 
     def lines_for(session_id: str) -> list[str]:
@@ -377,10 +377,11 @@ def test_the_models_are_retrained_by_themselves_when_the_data_or_the_code_change
     session_id = _imported_session(raw, 15)
     revision = ["abc1234-builder-data-1"]
     monkeypatch.setattr(pipeline, "_data_revision", lambda root: revision[0])
+    monkeypatch.setattr(pipeline, "_model_schedule_key", lambda root: revision[0])
     monkeypatch.setattr(pipeline, "training_grid_configs", lambda: (_config(),))
     trained: list[str] = []
     monkeypatch.setattr(pipeline, "_run_model_step",
-                        lambda root, progress, share, verdicts=None: trained.append(revision[0]) or {})
+                        lambda *args: trained.append(revision[0]) or ({}, [], revision[0]))
 
     assert pipeline.models_out_of_date(raw)
     pipeline.run_import_pipeline(raw, [session_id], allow_training=True)
@@ -407,9 +408,8 @@ def test_the_report_audits_itself_and_scores_every_strategy_variant(
     raw = tmp_path / "data" / "raw"
     session_id = _imported_session(raw, 15)
     monkeypatch.setattr(pipeline, "training_grid_configs", lambda: (_config(),))
-    monkeypatch.setattr(pipeline, "_run_model_step", lambda root, progress, share, verdicts=None: (
-        verdicts.extend(["random forest, 12-tick target / 8-tick stop: does not beat take-everything after costs"])
-        if verdicts is not None else None) or {})
+    monkeypatch.setattr(pipeline, "_run_model_step", lambda *args: (
+        {}, ["random forest, 12-tick target / 8-tick stop: does not beat take-everything after costs"], "test-revision"))
 
     result = pipeline.run_import_pipeline(raw, [session_id], allow_training=True)
     report = Path(result["reports"][0]).read_text(encoding="utf-8")  # type: ignore[index]
@@ -419,8 +419,8 @@ def test_the_report_audits_itself_and_scores_every_strategy_variant(
     assert data["self_check"] == {"sessions_checked": 1, "problems": 0}
     assert "## Strategy scoreboard" in report and "| paper exit rule | paper_parity |" in report
     assert len(data["scoreboard"]) == 10                           # both grids, every variant
-    assert "Verdict: No variant is profitable after costs yet." in report
-    assert "Verdict: 0 of 1 model(s) beat taking every trade after costs." in report
+    assert "## One-position comparison" in report
+    assert "0 of 1 evaluated model(s) beat the one-position baseline after costs." in report
     assert "self-check passed" in quiet[-1]
 
 
@@ -483,7 +483,7 @@ def test_models_train_once_when_a_purchase_has_finished_landing(
     session_id = _imported_session(raw, 15)
     monkeypatch.setattr(pipeline, "training_grid_configs", lambda: (_config(),))
     trained: list[int] = []
-    monkeypatch.setattr(pipeline, "_run_model_step", lambda root, progress, share, verdicts=None: trained.append(1) or {})
+    monkeypatch.setattr(pipeline, "_run_model_step", lambda *args: trained.append(1) or ({}, [], "test-revision"))
     ledger = raw.parent / ".databento_downloads" / "jobs.json"
     ledger.parent.mkdir(parents=True)
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -143,14 +143,14 @@ def test_throttle_yields_to_data_capture() -> None:
 def test_resolve_worker_count_respects_global_cpu_ceiling() -> None:
     """Every mode is clamped to the small global background ceiling."""
     hw = HardwareProfile(cpu_cores=8, total_memory_gb=32.0, gpu_name=None, gpu_available=False)
-    assert resolve_worker_count(hw, ResearchRuntimeConfig()) == 5
+    assert resolve_worker_count(hw, ResearchRuntimeConfig()) == 1
     big = HardwareProfile(cpu_cores=16, total_memory_gb=32.0, gpu_name=None, gpu_available=False)
-    assert resolve_worker_count(big, ResearchRuntimeConfig()) == 10
+    assert resolve_worker_count(big, ResearchRuntimeConfig()) == 1
     one = HardwareProfile(cpu_cores=1, total_memory_gb=4.0, gpu_name=None, gpu_available=False)
     assert resolve_worker_count(one, ResearchRuntimeConfig()) == 1
-    assert resolve_worker_count(hw, ResearchRuntimeConfig(high_performance=True)) == 5
-    assert resolve_worker_count(hw, ResearchRuntimeConfig(worker_count=100)) == 5
-    assert resolve_worker_count(hw, ResearchRuntimeConfig(worker_count=2)) == 2
+    assert resolve_worker_count(hw, ResearchRuntimeConfig(high_performance=True)) == 1
+    assert resolve_worker_count(hw, ResearchRuntimeConfig(worker_count=100)) == 1
+    assert resolve_worker_count(hw, ResearchRuntimeConfig(worker_count=2)) == 1
 
 
 def test_detect_hardware_reports_at_least_one_core() -> None:
@@ -227,7 +227,7 @@ def _finalized_session(raw_root: Path) -> SessionRef:
                     "previous_size": "0", "new_size": str(i % 40 + 1)})
         rec.record({"timestamp_ns": base + i * 1_000_000 + 1, "price": f"{price:.2f}", "size": "1",
                     "aggressor_side": "buy" if i % 2 else "sell", "instrument": "MNQ", "sequence_id": i + 1})
-    rec.finalize(clean_shutdown=True)
+    rec.finalize(clean_shutdown=True, ended_at_utc=rec.session_start_utc + timedelta(minutes=15))
     return SessionRef(rec.session_dir.name, rec.session_dir)
 
 

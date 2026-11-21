@@ -28,6 +28,7 @@ def _never_write_to_real_user_data(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     Autouse so it protects every test, including ones not yet written.
     """
+    monkeypatch.setenv("MNQ_OFFLINE_RUNTIME_DIR", str(tmp_path / "offline-runtime"))
     try:
         import app.gui.main_window as main_window
     except Exception:  # noqa: BLE001 - PySide6 absent: nothing to guard

@@ -11,12 +11,49 @@ raw file on disk is left untouched.
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import cast
+
+from app.research.slow_rules.prereg import HOLDOUT_DATES
+
+RESERVED_RESEARCH_DAYS = frozenset(day.isoformat() for day in HOLDOUT_DATES)
+_SESSION_CLOCK = re.compile(r"^session_(\d{8}T\d{6})Z(?:_|$)")
+
+
+@lru_cache(maxsize=4096)
+def reserved_session_id(session_id: str) -> bool:
+    """Recognize a reserved market day in a recorder ID, including archived variants."""
+    match = _SESSION_CLOCK.match(session_id)
+    if not match:
+        return False
+    try:
+        started = datetime.strptime(match[1], "%Y%m%dT%H%M%S").replace(tzinfo=UTC)
+    except ValueError:
+        return False
+    return _reserved_interval(started.isoformat(), None, 0)
+
+
+def _reserved_interval(start: str | None, end: str | None, delay_minutes: int) -> bool:
+    from app.research.causal_context import trading_day_for_timestamp
+
+    market_days = []
+    for timestamp in (start, end):
+        if timestamp:
+            try:
+                clock = datetime.fromisoformat(timestamp)
+                if clock.tzinfo is None:
+                    clock = clock.replace(tzinfo=UTC)
+                market_days.append(trading_day_for_timestamp(int(clock.timestamp()) * 10**9,
+                                                            delay_minutes * 60 * 10**9))
+            except (ValueError, OSError, OverflowError):
+                continue
+    return bool(market_days and any(min(market_days) <= day <= max(market_days) for day in RESERVED_RESEARCH_DAYS))
 
 PROVENANCE_SYNTHETIC = "SYNTHETIC"
 PROVENANCE_REAL_DELAYED = "REAL_DELAYED"
@@ -57,6 +94,18 @@ class SessionEntry:
     feed_delay_minutes: int = 0
     # Read-time corrections applied to the manifest's own labels (never exclusion reasons).
     notes: tuple[str, ...] = ()
+    reserved_for_research: bool = False
+
+
+def _apply_research_reservation(entry: SessionEntry) -> SessionEntry:
+    if not (_reserved_interval(entry.utc_start, entry.utc_end, entry.feed_delay_minutes)
+            or reserved_session_id(entry.session_id)):
+        return entry
+    reason = "reserved trading day for the final independent check"
+    return replace(entry, reserved_for_research=True, eligible_for_analysis=False,
+                   eligible_for_order_flow_replay=False, eligible_for_model_training=False,
+                   reasons=tuple(dict.fromkeys((*entry.reasons, reason))),
+                   model_training_reasons=tuple(dict.fromkeys((*entry.model_training_reasons, reason))))
 
 
 def classify_manifest(manifest: dict[str, object], manifest_path: Path) -> SessionEntry:
@@ -174,7 +223,7 @@ def classify_manifest(manifest: dict[str, object], manifest_path: Path) -> Sessi
     model_eligible = order_flow_eligible and not model_reasons
     valid_live = provenance == PROVENANCE_REAL_REALTIME and eligible and not is_delayed
 
-    return SessionEntry(
+    return _apply_research_reservation(SessionEntry(
         session_id=str(manifest.get("session_id") or manifest_path.parent.name),
         manifest_path=manifest_path,
         provenance=provenance,
@@ -197,7 +246,7 @@ def classify_manifest(manifest: dict[str, object], manifest_path: Path) -> Sessi
         reasons=tuple(reasons),
         model_training_reasons=tuple(dict.fromkeys(model_reasons)),
         feed_delay_minutes=delay if is_delayed and delay is not None and delay > 0 else 0,
-    )
+    ))
 
 
 def _bridge_training_reasons(manifest: dict[str, object], trades: int) -> list[str]:
@@ -386,7 +435,7 @@ def _carry_delay_along_streams(
                     f"{previous.session_id}: treated as delayed by {previous.feed_delay_minutes} min",
                 ),
             )
-            fixed[current.manifest_path] = current
+            fixed[current.manifest_path] = _apply_research_reservation(current)
         previous = current
     if not fixed:
         return entries

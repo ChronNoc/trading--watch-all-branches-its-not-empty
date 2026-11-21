@@ -51,6 +51,18 @@ def test_real_outcome_is_loaded_with_decimal_and_lineage(tmp_path: Path) -> None
     assert o.eligible_for_ledger is True
 
 
+def test_ledger_skips_reserved_files_and_old_rows_before_parsing(tmp_path: Path) -> None:
+    processed = tmp_path / "processed"
+    reserved_id = "session_20261104T143000Z__databento"
+    _write(processed, [
+        {**_REAL, "setup_id": "keep"},
+        {**_REAL, "setup_id": "by_day", "trading_day": "2026-11-05"},
+        {**_REAL, "setup_id": "by_id", "session_id": reserved_id},
+    ])
+    (processed / f"{reserved_id}.episodes.jsonl").write_bytes(b"\xff")
+    assert [row.setup_id for row in load_completed_real_outcomes(processed)] == ["keep"]
+
+
 def test_synthetic_provenance_is_structurally_rejected(tmp_path: Path) -> None:
     """The real loader refuses any SYNTHETIC-classified record."""
     fake = {**_REAL, "provenance": "SYNTHETIC"}

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -41,6 +41,14 @@ def test_trade_events_do_not_double_count_reference_price_samples() -> None:
         "aggressor_side": "sell", "instrument": "MNQU6", "sequence_id": 1,
     })
     assert accumulator.price_count == count_with_book + 1
+
+
+def test_reserved_day_is_reported_without_opening_any_recordings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(daily_module, "_discover_session_dirs", lambda *_: pytest.fail("reserved recording discovered"))
+    monkeypatch.setattr(daily_module, "load_completed_real_outcomes", lambda *_: pytest.fail("opened old outcomes"))
+    result = analyze_recorded_day(tmp_path / "raw", datetime(2026, 11, 5, tzinfo=UTC).date())
+    assert result.sessions == () and result.ledger_eligible_outcomes == 0
+    assert result.strategy_performance_status == "reserved_for_final_check"
 
 
 def test_daily_learning_report_summarizes_bookmap_recording(tmp_path: Path) -> None:
@@ -199,7 +207,7 @@ def _record_bookmap_session(raw_root: Path, *, delayed: bool) -> None:
         recorder.record_control_event({"type": "realtime_started", "timestamp_ns": timestamp_ns + 1})
 
     _record_book(recorder, timestamp_ns)
-    recorder.record_control_event({"type": "session_ended", "timestamp_ns": timestamp_ns + 8})
+    recorder.finalize(clean_shutdown=True, ended_at_utc=start + timedelta(seconds=1))
 
 
 def _record_book(recorder: MarketSessionRecorder, timestamp_ns: int) -> None:

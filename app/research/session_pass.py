@@ -57,6 +57,8 @@ def run_session_pass(
     ``research_jobs`` are this session's claimed (session, candidate) jobs; ``row_configs`` the
     training configurations whose rows should be stored (those already stored are skipped).
     """
+    if entry.reserved_for_research:
+        return SessionPassResult(entry.session_id, None, None, None, 0, "reserved for the final independent check")
     jobs = tuple(research_jobs)
     configs = tuple(row_configs)
     try:
@@ -78,7 +80,7 @@ def _shared_pass(
     configs: tuple["DatasetBuildConfig", ...],
 ) -> SessionPassResult:
     from app.machine_learning.challenger_pipeline import SessionRowsStatus, plan_session_rows, store_session_rows
-    from app.machine_learning.session_training import LabelReplay, build_session_training_rows_many
+    from app.machine_learning.session_training import LabelReplay, SessionDatasetSummary, build_session_training_rows_many
     from app.research.auto_research import _accepted_setups
     from app.research.build_orchestrator import BuildStatus, _episode_config, record_build, session_build
     from app.research.episode_builder import build_episodes_many
@@ -93,7 +95,7 @@ def _shared_pass(
         if configs else None
     needs_rows = rows_plan is not None and bool(rows_plan.missing)
 
-    with _LabelPlan(entry, processed_root, build_labels) as label_plan:
+    with _LabelPlan(entry, processed_root, labels_root, build_labels) as label_plan:
         build = label_plan if isinstance(label_plan, BuildStatus) else None
         # The policies to replay: the label policy first (its audit trail is kept), then every
         # research candidate that is not that very policy (only its episodes are read).
@@ -129,6 +131,9 @@ def _shared_pass(
                 also=labeling.observe if labeling is not None else None,
             )
             built_rows = labeling.finish() if labeling is not None else None
+            if built_rows is not None and (not results[0].data_quality_ok or results[0].ordering_ambiguous):
+                built_rows = [([], SessionDatasetSummary(entry.session_id, note="excluded by replay continuity or ordering"))
+                              for _ in built_rows]
             replays = 1
         elif needs_rows:                # only the training rows are missing: nothing to share with
             built_rows = build_session_training_rows_many(session_dir, rows_plan.training_configs)  # type: ignore[union-attr]
@@ -148,19 +153,19 @@ def _shared_pass(
     rows: SessionRowsStatus | None = None
     if rows_plan is not None:
         rows = store_session_rows(rows_plan, built_rows) if needs_rows else \
-            SessionRowsStatus(entry.session_id, "stored")       # type: ignore[arg-type]
+            SessionRowsStatus(entry.session_id, "stored", artifacts=rows_plan.artifacts)
     return SessionPassResult(entry.session_id, build, research, rows, replays)
 
 
 class _LabelPlan:
     """``session_build`` when labels were asked for; otherwise nothing to hold and nothing to build."""
 
-    def __init__(self, entry: "SessionEntry", processed_root: Path, build_labels: bool) -> None:
+    def __init__(self, entry: "SessionEntry", processed_root: Path, labels_root: Path, build_labels: bool) -> None:
         self._manager = None
         if build_labels:
             from app.research.build_orchestrator import session_build
 
-            self._manager = session_build(entry, processed_root)
+            self._manager = session_build(entry, processed_root, labels_root)
 
     def __enter__(self) -> "BuildStatus | str | None":
         return self._manager.__enter__() if self._manager is not None else None

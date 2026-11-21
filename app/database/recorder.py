@@ -397,7 +397,8 @@ class MarketSessionRecorder:
         self._write_manifest()
         return self.connection_events_path
 
-    def finalize(self, *, clean_shutdown: bool, reason: str | None = None) -> None:
+    def finalize(self, *, clean_shutdown: bool, reason: str | None = None,
+                 ended_at_utc: datetime | None = None) -> None:
         """Finalize the session manifest after the WebSocket stream ends."""
         if self.finalized:
             return
@@ -409,7 +410,7 @@ class MarketSessionRecorder:
         self.clean_shutdown = clean_shutdown
         if not clean_shutdown:
             self.continuity_status = reason or "incomplete"
-        self.utc_end = datetime.now(UTC).isoformat()
+        self.utc_end = (ended_at_utc or datetime.now(UTC)).astimezone(UTC).isoformat()
         self.finalized = True
         self._write_manifest()
 

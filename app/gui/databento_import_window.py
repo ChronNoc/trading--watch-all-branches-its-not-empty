@@ -372,12 +372,13 @@ def _plan_text(plan: DownloadPlan) -> str:
 
 def _bars_plan_text(plan: BarsPlan) -> str:
     """One line: which one-minute bars would be bought, for how much, and what is already there."""
-    if plan.nothing_to_do:
+    if plan.nothing_to_do and not plan.partial:
         return f"The NQ and ES one-minute bars already reach {plan.last_day}. Nothing to buy."
     parts = [f"{run.label}: ${run.cost:.2f}" if run.job is None else f"{run.label}: already paid (download only)"
              for run in plan.runs]
     if plan.up_to_date:
         parts.append(f"{', '.join(plan.up_to_date)} already up to date")
+    parts.extend(plan.partial)
     return "; ".join(parts) + f". Total ${plan.total_cost:.2f}."
 
 
@@ -742,6 +743,7 @@ class DatabentoImportScreen(DashboardScreen):
             question = (
                 f"Buy NQ and ES one-minute bars from Databento for ${plan.total_cost:.2f}?\n\n"
                 + "\n".join(f"  {run.label}" for run in plan.to_buy)
+                + ("\n\n" + "\n".join(plan.partial) if plan.partial else "")
                 + "\n\nIt is charged to your Databento account (any free credit is used first). Bars you already "
                 "have are not bought again."
             )
@@ -951,7 +953,10 @@ class DatabentoImportScreen(DashboardScreen):
 
     def apply_progress(self, event: ProgressEvent) -> None:
         where = f"File {event.file_index} of {event.file_count} · " if event.file_count > 1 else ""
-        if event.stage == "scanning":
+        if event.stage == "queued":
+            self.state_badge.set_status("QUEUED", "neutral")
+            self.status_line.setText(event.message)
+        elif event.stage == "scanning":
             self.state_badge.set_status("READING", "neutral")
             self.status_line.setText(f"{where}Reading {event.file} to see which days it holds…")
             self.rows_meter.set_fraction(0.0, f"{event.done:,} rows scanned")
@@ -1038,6 +1043,8 @@ class DatabentoImportScreen(DashboardScreen):
             return
         if view.state == "running":
             self.state_badge.set_status("TRAINING", "neutral")
+        elif view.state == "queued":
+            self.state_badge.set_status("QUEUED", "neutral")
         elif view.state == "finished":
             self.state_badge.set_status("PIPELINE FINISHED", "ok")
         elif view.state == "failed":

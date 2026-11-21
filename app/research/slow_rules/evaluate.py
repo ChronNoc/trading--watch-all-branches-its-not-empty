@@ -18,6 +18,8 @@ import numpy as np
 
 from app.research.slow_rules import prereg
 from app.research.slow_rules.bars import Session
+from app.research.slow_rules.calendar import expected_minutes
+from app.research.slow_rules.integrity import check_session
 from app.research.slow_rules.rules import (
     RULE_FUNCTIONS,
     DayContext,
@@ -117,12 +119,9 @@ def _finite(value: float | int) -> float | int | None:
 def _p_one_sided(t: float, df: int) -> float:
     if not math.isfinite(t) or df < 1:
         return float("nan")
-    try:
-        from scipy.stats import t as student_t
+    from scipy.stats import t as student_t
 
-        return float(student_t.sf(t, df))
-    except ImportError:  # pragma: no cover - scipy ships with the ML extras
-        return 0.5 * math.erfc(t / math.sqrt(2.0))
+    return float(student_t.sf(t, df))
 
 
 def day_nets(run: RuleRun, cost: float, start: date, end: date) -> tuple[np.ndarray, int, float]:
@@ -177,12 +176,20 @@ def sign_flip_percentile(run: RuleRun, cost: float, start: date, end: date, *,
 
 
 def coverage(sessions: Sequence[Session]) -> dict[str, object]:
-    before = sum(1 for session in sessions if session.day < prereg.AFTER)
-    after = sum(1 for session in sessions if session.day >= prereg.AFTER)
+    """Count distinct, complete, scheduled sessions within the registered sample."""
+    dates = set()
+    for session in sessions:
+        if session.day < prereg.DATA_START or session.day in prereg.HOLDOUT_DATES:
+            continue
+        expected = expected_minutes(session.day)
+        if expected and session.minutes_present == expected and check_session(session, expected) is None:
+            dates.add(session.day)
+    before = sum(day < prereg.AFTER for day in dates)
+    after = len(dates) - before
     return {
-        "sessions": len(sessions),
-        "first": sessions[0].day.isoformat() if sessions else None,
-        "last": sessions[-1].day.isoformat() if sessions else None,
+        "sessions": len(dates),
+        "first": min(dates).isoformat() if dates else None,
+        "last": max(dates).isoformat() if dates else None,
         "before_2018": before,
         "from_2018": after,
         "enough": before >= prereg.MIN_SESSIONS_EACH_SIDE and after >= prereg.MIN_SESSIONS_EACH_SIDE,
@@ -256,6 +263,8 @@ def plain_summary(result: dict[str, object]) -> str:
             f"Not enough history yet: NQ has {nq['before_2018']} sessions before 2018 and {nq['from_2018']} after "
             f"(the test needs {prereg.MIN_SESSIONS_EACH_SIDE} of each, in NQ and ES). Nothing can pass or fail.")
     for rule, entry in dict(result.get("rules", {})).items():  # type: ignore[arg-type]
+        if "nq_after_2018" not in entry:
+            continue
         after = entry["nq_after_2018"]
         mean = after["mean"]
         mean_text = f"{mean * 10_000:+.2f} bp" if isinstance(mean, float) else "n/a"
@@ -264,7 +273,8 @@ def plain_summary(result: dict[str, object]) -> str:
         lines.append(f"{rule}: {entry['status']} - {after['days']} trading days after 2018, "
                      f"mean net {mean_text} a day, t {t_text}{reason}")
     passed = result.get("passed") or []
-    lines.append(f"Passed: {', '.join(passed)}." if passed else "No rule passed.")  # type: ignore[arg-type]
+    if cover["enough"]:  # type: ignore[index]
+        lines.append(f"Passed: {', '.join(passed)}." if passed else "No rule passed.")  # type: ignore[arg-type]
     return "\n".join(lines)
 
 

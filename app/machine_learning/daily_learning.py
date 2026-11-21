@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -13,7 +13,7 @@ from pathlib import Path
 from app.market.state import MarketState
 from app.research.real_episodes import load_completed_real_outcomes
 from app.research.replay_loader import stream_session_events_with_stats
-from app.research.session_catalog import SessionEntry, classify_manifest
+from app.research.session_catalog import RESERVED_RESEARCH_DAYS, SessionEntry, classify_manifest, reserved_session_id
 
 NANOSECONDS_PER_SECOND = 1_000_000_000
 OBSERVE_ONLY_NOTICE = (
@@ -160,11 +160,17 @@ def analyze_recorded_day(
     processed_root: str | Path | None = None,
 ) -> DailyConsistencySummary:
     """Analyze all recorded Bookmap sessions under ``raw_root/YYYY-MM-DD``."""
+    if trading_date.isoformat() in RESERVED_RESEARCH_DAYS:
+        return replace(build_daily_consistency_summary(trading_date, ()),
+                       blockers=("This date is reserved for the final research check.",),
+                       strategy_performance_status="reserved_for_final_check")
     learning_config = config or DailyLearningConfig()
     date_dir = Path(raw_root) / trading_date.isoformat()
     sessions = tuple(
-        _analyze_session(session, learning_config)
+        summary
         for session in _discover_session_dirs(date_dir)
+        if not reserved_session_id(session.name)
+        and (summary := _analyze_session(session, learning_config)) is not None
     )
     derived_processed_root = Path(processed_root) if processed_root is not None else Path(raw_root).parent / "processed"
     outcomes = tuple(
@@ -252,13 +258,11 @@ def analyze_and_write_daily_learning_report(
     processed_root: str | Path | None = None,
 ) -> DailyLearningReportPaths:
     """Analyze a recorded day and write the daily learning report artifacts."""
-    summary = analyze_recorded_day(
-        raw_root,
-        trading_date,
-        config=config,
-        processed_root=processed_root,
-    )
-    return write_daily_learning_report(summary, report_root)
+    from app.runtime.heavy_work import heavy_work
+
+    with heavy_work(Path(raw_root)):
+        summary = analyze_recorded_day(raw_root, trading_date, config=config, processed_root=processed_root)
+        return write_daily_learning_report(summary, report_root)
 
 
 def render_daily_learning_markdown(summary: DailyConsistencySummary) -> str:
@@ -438,10 +442,12 @@ class _StreamingSessionAccumulator:
         return (self.aggressive_buy + self.aggressive_sell) / elapsed if elapsed > 0 else Decimal("0")
 
 
-def _analyze_session(session_dir: Path, config: DailyLearningConfig) -> SessionLearningSummary:
+def _analyze_session(session_dir: Path, config: DailyLearningConfig) -> SessionLearningSummary | None:
     manifest_path = session_dir / "session_manifest.json"
     manifest = _read_manifest(manifest_path)
     entry = classify_manifest(manifest, manifest_path) if manifest_path.exists() else None
+    if entry is not None and entry.reserved_for_research:
+        return None
     if entry is not None and entry.finalized and not entry.eligible_for_analysis:
         return _manifest_only_summary(
             session_dir,
