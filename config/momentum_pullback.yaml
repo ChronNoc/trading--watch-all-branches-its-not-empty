@@ -1,0 +1,120 @@
+# Momentum pullback strategy (paper / backtest only).
+#
+# Every value the strategy, the backtest and the experiments use lives here, so a rule can
+# be changed without a code edit. Distances are in ticks (MNQ/NQ tick = 0.25 point) or tied
+# to candle structure. ATR is not used anywhere. Money values are strings so they load as
+# Decimal. This file never enables LIVE mode and has no broker settings.
+
+data:
+  dataset: GLBX.MDP3
+  signal_symbol: NQ.v.0          # order flow (deeper book)
+  execution_symbol: MNQ.v.0      # fills, P&L, sizing
+  # NQ mbp-10 carries every NQ trade AND the 10-level book, so NQ needs no separate trades file.
+  signal_schema: mbp-10
+  execution_schema: trades
+  use_mbo: false                 # MBO absorption / spoof tracking; heavy, off for the first run
+  start: "2026-05-01"
+  end: "2026-12-11"              # inclusive
+  cache_dir: data/databento_cache/momentum_pullback
+  feature_dir: data/databento_cache/momentum_pullback/features
+
+session:
+  timezone: America/New_York
+  start: "09:30"
+  end: "16:00"
+  no_entry_after: "15:45"
+  sub_sessions:                  # reporting buckets, by entry time
+    ny_open: ["09:30", "10:30"]
+    midday: ["10:30", "13:30"]
+    afternoon: ["13:30", "16:00"]
+
+timeframes: [60, 180]            # candle length in seconds: 1-minute and 3-minute
+
+account:
+  starting_equity: "50000"
+  risk_per_trade_pct: "0.333"
+  point_value: "2"               # MNQ dollars per point per contract
+  tick_size: "0.25"
+  commission_per_side: "0.62"    # per contract per side, commission + exchange + NFA ($1.24 round turn)
+  slippage_ticks: 1
+
+momentum:
+  lookback_candles: 5
+  min_net_ticks: 8               # close[-1] vs open[-N] must move at least this far
+  min_direction_candles: 3       # candles of N that closed in the direction
+  require_structure: true        # lower highs + lower lows (short) between window halves
+  use_cvd_slope: true            # NQ CVD slope over the window must agree
+
+setup:
+  max_ref_lookback: 4            # reference candle must be within the last N completed candles
+  min_ref_range_ticks: 8
+  min_pullback_candles: 1
+  max_pullback_candles: 3
+  require_pullback_hold: true    # pullback candles must not trade past the reference candle's far side
+  pullback_fill_min: "0.30"      # pullback must fill at least this share of the reference range
+  pullback_fill_max: "0.70"
+  premium_zone_min: "0.50"       # entry only in the upper part of the range (short), mirror for long
+  pullback_max_opposite_delta_ratio: "0.20"   # of_pullback_delta: |opposite delta| / volume
+
+trigger:
+  min_wait_sec: 10
+  max_wait_sec: 45
+  min_move_ticks: 4
+  against_cancel_ticks: 8        # candle moves this far against momentum first -> no entry this candle (2 NQ points)
+  min_trigger_delta: 0           # of_trigger_delta: candle delta so far must be beyond this (sign by side)
+  sweep_lookback_sec: 60         # of_sweep_confirm
+  sweep_min_levels: 3
+
+stops:
+  stop_buffer_ticks: 2
+  trail_activation_r: "1.0"
+  trail_interval_sec: 5          # 0 means "at candle close"
+  trail_buffer_ticks: 2
+  exit_mode: trail               # trail | candle_renew
+
+order_flow:
+  of_pullback_delta: false
+  of_trigger_delta: false
+  of_entry_absorption: false
+  of_sweep_confirm: false
+  of_liquidity_real: false
+  of_early_tighten: false
+  book_levels: 5                 # book_imbalance over the top N levels
+  absorption_window_sec: 10
+  absorption_min_volume: 60      # NQ contracts traded into one level that held
+  absorption_refill_ratio: "0.5" # resting size at the level must stay >= ratio x its start (book data)
+  absorption_lookback_sec: 30    # entry absorption must be this recent
+  flip_window_sec: 5
+  flip_min_delta: 40             # NQ delta against the position within flip_window -> tighten
+  liquidity_band_ticks: 4
+  liquidity_min_size: 40         # NQ contracts resting in the band beyond the level
+  large_order_min_size: 50       # NQ contracts: a "large" resting order
+  spoof_touch_ticks: 2           # pulled before price came this close -> likely spoof
+  spoof_lookback_sec: 300
+
+daily:
+  max_trades: 3
+  daily_loss_limit_pct: "1.0"
+  cap_third_after_two_wins: true
+  stop_after_third: true
+
+experiments:
+  split: ["0.6", "0.2", "0.2"]   # train / validation / test, chronological by trading day
+  walk_forward_train_days: 40
+  walk_forward_test_days: 10
+  overfit_ratio: "0.5"           # validation composite below this share of train composite -> overfit
+  workers: 4
+  sweep_entry:
+    min_wait_sec: [5, 8, 10, 15, 20]
+    max_wait_sec: [30, 45, 55]
+    min_move_ticks: [2, 4, 6, 8]
+    pullback_fill: [["0.20", "0.60"], ["0.30", "0.70"], ["0.40", "0.80"]]
+  sweep_exit:
+    trail_activation_r: ["0.5", "1.0", "1.5"]
+    trail_interval_sec: [5, 15, 0]
+    trail_buffer_ticks: [0, 2, 4, 8]
+    exit_mode: [trail, candle_renew]
+
+report:
+  sample_trades: 10
+  plot_padding_candles: 8

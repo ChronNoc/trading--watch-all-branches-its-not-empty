@@ -86,3 +86,9 @@ data/autonomous/
 
 # Runtime-generated reports (session, daily paper, daily learning). Regenerated.
 data/reports/
+
+# Momentum pullback backtest: Databento cache, prepared per-second days, synthetic days,
+# and the (large) per-decision logs written beside each report
+data/databento_cache/
+data/synthetic/
+reports/momentum_pullback_*/*_decisions_*.jsonl
