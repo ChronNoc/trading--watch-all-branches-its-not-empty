@@ -206,7 +206,7 @@ def sweep(
                     around.append(results[tuple(other)])
         stability = Decimal(str(statistics.median([float(_eligible(m)) for m in around]))).quantize(Decimal("0.0001"))
         rows.append(SweepRow(expand(names, [values[i][j] for i, j in enumerate(point)]), metrics, stability, len(around) - 1))
-    rows.sort(key=lambda row: (row.stability, _eligible(row.train)), reverse=True)
+    rows.sort(key=lambda row: (row.stability, _eligible(row.train), row.train.trades), reverse=True)
     return rows
 
 

@@ -337,6 +337,9 @@ def _timeframe_sections(report: TimeframeReport, config: StrategyConfig, days: d
     s = Section(f"{name} candles: verdict")
     s.para(f"Verdict: {report.verdict.upper()}. {report.verdict_reason}.")
     s.para(f"Chosen configuration (picked on train, most stable region): {_overrides_text(report.chosen.overrides)}.")
+    if report.entry_sweep and max(row.train.trades for row in report.entry_sweep) < 20:
+        s.para("No entry configuration reached 20 trades on train, so no configuration could be ranked: the pick below is the "
+               "one with the most trades among equals, not a meaningful optimum. Treat every number in this section as too thin to judge.")
     if report.chosen.overfit:
         s.para("Warning: the chosen configuration's validation result is much worse than train (flagged as overfit).")
     rows = [["Train", *metric_cells(report.chosen.train)], ["Validation", *metric_cells(report.chosen.validation)],
