@@ -1,21 +1,23 @@
-"""Momentum pullback strategy: data, backtest and report from the command line (paper only).
+"""Momentum pullback strategy: backtest and report on data you already own (paper only).
 
-    python -m tools.momentum_pullback_backtest quote                  # price the Databento files (buys nothing)
-    python -m tools.momentum_pullback_backtest download --max-cost 250 # buy + download if the quote is <= $250
-    python -m tools.momentum_pullback_backtest prepare                # cached files -> per-second arrays
-    python -m tools.momentum_pullback_backtest run                    # full protocol + report (Databento data)
-    python -m tools.momentum_pullback_backtest run --synthetic        # same, on seeded synthetic data
+    python -m tools.momentum_pullback_backtest run                     # full protocol + report on owned data
+    python -m tools.momentum_pullback_backtest owned                   # re-download files of jobs you already paid for
+    python -m tools.momentum_pullback_backtest import-files <folder>   # use Databento CSV files already on disk
+    python -m tools.momentum_pullback_backtest prepare                 # owned data -> per-second arrays
+    python -m tools.momentum_pullback_backtest run --synthetic         # pipeline check on seeded synthetic data
 
-``run`` prepares any downloaded day that is not prepared yet, so after ``download`` the whole
-backtest is one command. It never places an order and never touches LIVE mode.
+This tool CANNOT buy data: it has no pricing or purchase command and never calls Databento's
+purchase endpoint. It reads, per day, the best of: a cached Databento file, a file of a job you
+already paid for (``owned``, free to re-download until Databento expires the job), or a session
+the app already imported into ``data/raw``. ``run`` prepares whatever owned day is not prepared
+yet, so the whole backtest is one command. It never places an order and never touches LIVE mode.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime
-from decimal import Decimal
+from datetime import date, datetime
 from pathlib import Path
 
 from app.strategy.momentum_pullback.config import DEFAULT_CONFIG_PATH, StrategyConfig, load_config
@@ -33,33 +35,66 @@ def _client():
 
 
 def _days(config: StrategyConfig) -> list:
-    from app.strategy.momentum_pullback.download import trading_days
+    from app.strategy.momentum_pullback.owned import trading_days
 
     return trading_days(config.data.start, config.data.end)
 
 
 def prepare(config: StrategyConfig, log=print) -> list[Path]:
-    """Build the per-second cache for every downloaded day that is not cached yet."""
-    from app.strategy.momentum_pullback.databento_files import build_day
-    from app.strategy.momentum_pullback.download import cached_day_files
+    """Build the per-second cache for every owned day in range that is not cached yet.
 
+    Per day the source is a cached Databento CSV if there is one, otherwise a session the app
+    already imported into ``data.raw_sessions_dir``. Days whose data does not cover the
+    session are left out, with the reason logged.
+    """
+    from app.strategy.momentum_pullback import raw_sessions
+    from app.strategy.momentum_pullback.databento_files import IncompleteDay, build_day
+    from app.strategy.momentum_pullback.owned import cached_day_files
+
+    days = set(_days(config))
     out: list[Path] = []
-    for files in cached_day_files(config.data, _days(config)):
-        target = config.data.feature_dir / f"{files.day.isoformat()}.npz"
-        if not target.is_file():
-            log(f"preparing {files.day}")
-            build_day(files, config.session, config.order_flow).save(target)
-        out.append(target)
-    return out
+    counts = {"csv": 0, "imported": 0, "left out": 0}
+
+    def target(day) -> Path:
+        return config.data.feature_dir / f"{day.isoformat()}.npz"
+
+    def build(day, make) -> None:
+        if not target(day).is_file():
+            log(f"preparing {day}")
+            try:
+                make().save(target(day))
+            except IncompleteDay as reason:
+                counts["left out"] += 1
+                log(f"left out {reason}")
+                return
+        out.append(target(day))
+
+    csv_days = cached_day_files(config.data, sorted(days))
+    for files in csv_days:
+        build(files.day, lambda files=files: build_day(files, config.session, config.order_flow))
+    counts["csv"] = len(csv_days)
+    covered = {files.day for files in csv_days}
+    sessions = raw_sessions.find_sessions(config.data.raw_sessions_dir, config.data)
+    for day, (execution, signal) in raw_sessions.pairs_by_day(sessions, config.data).items():
+        if day in days and day not in covered:
+            counts["imported"] += 1
+            build(day, lambda e=execution, s=signal: raw_sessions.build_day(e, s, config.session, config.order_flow))
+    log(f"owned days: {counts['csv']} from Databento files, {counts['imported']} from imported sessions, "
+        f"{counts['left out']} left out")
+    return sorted(set(out))
+
+
+SYNTHETIC_SPAN = (date(2026, 5, 1), date(2026, 12, 11))  # fixed: the owned-data range can reach back to 2010
 
 
 def synthetic_days(config: StrategyConfig, log=print) -> list[DayData]:
-    """Seeded synthetic sessions over the configured dates (cached under data/synthetic)."""
+    """Seeded synthetic sessions over a fixed seven-month span (cached under data/synthetic)."""
+    from app.strategy.momentum_pullback.owned import trading_days
     from app.strategy.momentum_pullback.synthetic import synthetic_day
 
     folder = Path("data/synthetic/momentum_pullback")
     days: list[DayData] = []
-    for index, day in enumerate(_days(config)):
+    for index, day in enumerate(trading_days(*SYNTHETIC_SPAN)):
         path = folder / f"{day.isoformat()}.npz"
         if path.is_file():
             days.append(DayData.load(path))
@@ -82,7 +117,10 @@ def run(config: StrategyConfig, *, synthetic: bool, out_dir: Path, command: str,
     else:
         paths = prepare(config, log)
         if not paths:
-            raise SystemExit("No prepared Databento days. Run `quote`, then `download --max-cost <usd>`, then `run` again.")
+            raise SystemExit(
+                "No owned Databento days found. Put the files you already bought where this tool can see them: "
+                "run `owned` (with DATABENTO_API_KEY set) to re-download paid jobs, `import-files <folder>` for CSV "
+                "files on disk, or point data.raw_sessions_dir at the app's data/raw folder. Nothing is ever bought.")
         from app.strategy.momentum_pullback.data import load_days
 
         days = load_days(paths)
@@ -100,6 +138,10 @@ def run(config: StrategyConfig, *, synthetic: bool, out_dir: Path, command: str,
         skipped.append("MBO (data.use_mbo is false): large-order / spoof tracking uses the mbp-10 proxy instead")
     if not any(day.has_book for day in days):
         skipped.append("book data: of_liquidity_real could not be evaluated and absorption ran without the refill check")
+    from collections import Counter
+
+    flow = Counter(day.signal_source for day in days)
+    data_notes = [] if synthetic else [f"order flow from {name}: {count} days" for name, count in sorted(flow.items())]
     meta = ReportMeta(
         source="synthetic" if synthetic else "databento",
         first_day=days[0].day.isoformat(), last_day=days[-1].day.isoformat(), day_count=len(days),
@@ -107,6 +149,7 @@ def run(config: StrategyConfig, *, synthetic: bool, out_dir: Path, command: str,
         split_spans=(f"{split.train[0].day} to {split.train[-1].day}", f"{split.validation[0].day} to {split.validation[-1].day}",
                      " to ".join(split.test.span)),
         command=command, skipped=skipped, generated=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        data_notes=data_notes, mnq_flow_days=0 if synthetic else sum(count for name, count in flow.items() if name != "NQ"),
     )
     stamp = datetime.now().strftime("%Y-%m-%d") + ("_synthetic" if synthetic else "")
     md, page = write_report(reports, meta, config, days, out_dir, stamp)
@@ -117,26 +160,29 @@ def run(config: StrategyConfig, *, synthetic: bool, out_dir: Path, command: str,
 def main(argv: list[str] | None = None) -> int:
     """Command-line entry point."""
     parser = argparse.ArgumentParser(prog="python -m tools.momentum_pullback_backtest", description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("quote", "download", "prepare", "run"))
+    parser.add_argument("command", choices=("run", "owned", "import-files", "prepare"))
+    parser.add_argument("folder", nargs="?", type=Path, help="import-files: folder holding Databento CSV files")
+    parser.add_argument("--symbol", help="import-files: the files' instrument, if they carry no symbol column")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--synthetic", action="store_true", help="run on seeded synthetic data (pipeline test, not evidence)")
-    parser.add_argument("--max-cost", type=Decimal, help="download: the most you agree to pay, in US dollars")
     parser.add_argument("--out", type=Path, default=Path("reports"))
     parser.add_argument("--workers", type=int, help="parallel worker processes for the sweeps")
     args = parser.parse_args(argv)
     config = load_config(args.config)
     if args.workers:
         config = config.with_values(**{"experiments.workers": args.workers})
-    if args.command == "quote":
-        from app.strategy.momentum_pullback.download import quote
+    if args.command == "owned":
+        from app.strategy.momentum_pullback.owned import fetch_owned
 
-        quote(_client(), config.data, config.session, _days(config))
-    elif args.command == "download":
-        if args.max_cost is None:
-            raise SystemExit("download needs --max-cost <usd>: run `quote` first and pass the price you agree to.")
-        from app.strategy.momentum_pullback.download import buy_and_download
+        found = fetch_owned(_client(), config.data, _days(config))
+        print(f"{len(found.downloaded)} paid file(s) downloaded, {found.already_cached} already here, "
+              f"{len(found.expired)} paid job(s) expired at Databento. Nothing was bought.")
+    elif args.command == "import-files":
+        if args.folder is None:
+            raise SystemExit("import-files needs the folder that holds your Databento CSV files.")
+        from app.strategy.momentum_pullback.owned import import_files
 
-        buy_and_download(_client(), config.data, config.session, _days(config), args.max_cost)
+        print(f"{len(import_files(args.folder, config.data, args.symbol))} file(s) added")
     elif args.command == "prepare":
         print(f"{len(prepare(config))} days prepared")
     else:

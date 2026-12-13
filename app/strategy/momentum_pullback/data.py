@@ -71,6 +71,7 @@ class DayData:
     pulled_px: np.ndarray            # ticks
     pulled_size: np.ndarray
     pulled_source: str = "none"      # "mbp-10", "mbo" or "none"
+    signal_source: str = "NQ"        # product of the sig_* / volume / book arrays ("MNQ" when no NQ data is owned)
 
     @property
     def basis(self) -> np.ndarray:
@@ -115,7 +116,7 @@ class DayData:
         path.parent.mkdir(parents=True, exist_ok=True)
         arrays = {item.name: getattr(self, item.name) for item in fields(self) if isinstance(getattr(self, item.name), np.ndarray)}
         meta = np.array([self.day.isoformat(), str(self.session_start_ns), str(self.length_sec),
-                         str(int(self.has_book)), self.pulled_source])
+                         str(int(self.has_book)), self.pulled_source, self.signal_source])
         temporary = path.with_name(path.name + ".tmp.npz")
         np.savez_compressed(temporary, _meta=meta, **arrays)
         temporary.replace(path)
@@ -132,6 +133,7 @@ class DayData:
             length_sec=int(meta[2]),
             has_book=bool(int(meta[3])),
             pulled_source=str(meta[4]),
+            signal_source=str(meta[5]) if len(meta) > 5 else "NQ",
             **arrays,
         )
 
@@ -310,6 +312,7 @@ def empty_book(length: int) -> dict[str, np.ndarray]:
 def assemble_day(
     day: date, start_ns: int, length: int, execution: dict[str, np.ndarray], signal: dict[str, np.ndarray],
     book: dict[str, np.ndarray] | None, pulled: dict[str, np.ndarray] | None, pulled_source: str,
+    signal_source: str = "NQ",
 ) -> DayData:
     """Combine the prepared parts into a :class:`DayData`."""
     return DayData(
@@ -318,6 +321,7 @@ def assemble_day(
         **execution, **signal, **(book or empty_book(length)),
         **(pulled or _pulled_arrays([], [], [], [])),
         pulled_source=pulled_source if pulled else "none",
+        signal_source=signal_source,
     )
 
 

@@ -1,4 +1,4 @@
-"""Databento file parsing, config loading, the sealed test set and the download spending guard."""
+"""Databento file parsing, config loading and the sealed test set."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from app.discovery.splits import HoldoutAlreadyConsumedError
 from app.strategy.momentum_pullback.config import DEFAULT_CONFIG_PATH, ORDER_FLOW_FLAGS, StrategyConfig, load_config
 from app.strategy.momentum_pullback.data import NS, DayData, session_start_ns
 from app.strategy.momentum_pullback.databento_files import DayFiles, build_day
-from app.strategy.momentum_pullback.download import Need, buy_and_download, needs
 from app.strategy.momentum_pullback.experiments import SealedTestSet, is_overfit, split_days
 from app.strategy.momentum_pullback.metrics import compute_metrics
 from app.strategy.momentum_pullback.synthetic import synthetic_day
@@ -61,7 +60,7 @@ def _write(tmp_path: Path) -> DayFiles:
 
 def test_databento_files_become_per_second_arrays(tmp_path: Path) -> None:
     """Prices to ticks, ts_event order, aggressor sides, sweeps and the per-second book."""
-    day = build_day(_write(tmp_path), CONFIG.session, CONFIG.order_flow)
+    day = build_day(_write(tmp_path), CONFIG.session, CONFIG.order_flow, require_full_session=False)
     assert day.length_sec == CONFIG.session.length_sec
     assert list(day.exe_close[:7]) == [84000, 84004, 84004, 84004, 84004, 84010, 84010]
     assert list(day.exe_tick_px) == [84000, 84004, 84010]  # the spread print is dropped
@@ -124,39 +123,3 @@ def test_overfit_flag() -> None:
     assert is_overfit(good, good, Decimal("0.5")) is False
     sealed = SealedTestSet([])
     assert sealed.size == 0
-
-
-class _FakeClient:
-    def __init__(self, price: str) -> None:
-        self.price = Decimal(price)
-        self.submitted: list[object] = []
-
-    def get_cost(self, request: object) -> Decimal:
-        return self.price
-
-    def submit_job(self, request: object) -> str:
-        self.submitted.append(request)
-        return f"job-{len(self.submitted)}"
-
-
-def test_nothing_is_bought_above_the_spending_cap(tmp_path: Path) -> None:
-    """The quote is checked against --max-cost before any job is submitted."""
-    data = CONFIG.data.__class__(cache_dir=tmp_path)
-    client = _FakeClient("12.50")
-    with pytest.raises(RuntimeError, match="above your cap"):
-        buy_and_download(client, data, CONFIG.session, [DAY, date(2026, 6, 3)], Decimal("49.99"), log=lambda _: None)
-    assert client.submitted == []
-
-
-def test_needs_cover_execution_and_signal_and_cached_files_are_skipped(tmp_path: Path) -> None:
-    """MNQ trades + NQ mbp-10 per day (MBO only when enabled); a cached file is never re-requested."""
-    data = CONFIG.data.__class__(cache_dir=tmp_path)
-    wanted = needs(data, [DAY])
-    assert {(n.symbol, n.schema) for n in wanted} == {("MNQ.v.0", "trades"), ("NQ.v.0", "mbp-10")}
-    cached = Need("MNQ.v.0", "trades", DAY).path(tmp_path)
-    cached.parent.mkdir(parents=True)
-    cached.write_text("x", encoding="utf-8")
-    from app.strategy.momentum_pullback.download import missing
-
-    assert [(n.symbol, n.schema) for n in missing(data, [DAY])] == [("NQ.v.0", "mbp-10")]
-    assert len(needs(data.__class__(cache_dir=tmp_path, use_mbo=True), [DAY])) == 3

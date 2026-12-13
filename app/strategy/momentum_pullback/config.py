@@ -42,10 +42,12 @@ class DataConfig:
     signal_schema: str = "mbp-10"
     execution_schema: str = "trades"
     use_mbo: bool = False
+    signal_fallback: bool = True     # no NQ data owned for a day: take the order flow from MNQ itself
     start: date = date(2026, 5, 1)
     end: date = date(2026, 12, 11)
     cache_dir: Path = Path("data/databento_cache/momentum_pullback")
     feature_dir: Path = Path("data/databento_cache/momentum_pullback/features")
+    raw_sessions_dir: Path = Path("data/raw")
 
 
 @dataclass(frozen=True, slots=True)

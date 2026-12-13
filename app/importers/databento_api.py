@@ -255,6 +255,20 @@ class HistoricalClient:
             ))
         return files
 
+    def list_jobs(self, since: datetime, states: tuple[str, ...] = ("done", "expired")) -> list[Mapping[str, object]]:
+        """Batch jobs this account already submitted since ``since`` (read-only; buys nothing).
+
+        Used to find data that is already paid for: the files of a ``done`` job can be
+        downloaded again at no charge until Databento expires the job.
+        """
+        listing = self._json("GET", "batch.list_jobs", query={
+            "states": ",".join(states),
+            "since": since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+        if not isinstance(listing, list):
+            raise DatabentoError("Databento returned an unexpected job list.")
+        return [job for job in listing if isinstance(job, Mapping)]
+
     def find_job(self, request: RangeRequest, since: datetime) -> str | None:
         """The id of a job for exactly ``request`` that Databento received since ``since``, or None.
 

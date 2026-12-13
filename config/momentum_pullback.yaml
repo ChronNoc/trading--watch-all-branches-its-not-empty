@@ -6,17 +6,21 @@
 # Decimal. This file never enables LIVE mode and has no broker settings.
 
 data:
+  # Only data you ALREADY PAID FOR is used; this tool has no way to buy anything.
+  # Sources, best first, per day: a cached Databento file, a paid job still at Databento
+  # (re-downloaded at no charge), or a session the app already imported into data/raw.
   dataset: GLBX.MDP3
-  signal_symbol: NQ.v.0          # order flow (deeper book)
+  signal_symbol: NQ.v.0          # order flow (deeper book), when you own NQ data for the day
   execution_symbol: MNQ.v.0      # fills, P&L, sizing
-  # NQ mbp-10 carries every NQ trade AND the 10-level book, so NQ needs no separate trades file.
-  signal_schema: mbp-10
-  execution_schema: trades
-  use_mbo: false                 # MBO absorption / spoof tracking; heavy, off for the first run
-  start: "2026-05-01"
+  signal_schema: mbp-10          # NQ mbp-10 carries every NQ trade AND the 10-level book
+  execution_schema: trades       # an MNQ mbp-10 file (the app's usual purchase) works too: it holds every trade
+  signal_fallback: true          # no NQ for a day: use MNQ's own trades and book as the order flow
+  use_mbo: false                 # MBO absorption / spoof tracking, only if you own MBO files
+  start: "2010-06-06"            # every owned day in this range is used
   end: "2026-12-11"              # inclusive
   cache_dir: data/databento_cache/momentum_pullback
   feature_dir: data/databento_cache/momentum_pullback/features
+  raw_sessions_dir: data/raw     # sessions the app imported (trades.parquet + depth.parquet)
 
 session:
   timezone: America/New_York

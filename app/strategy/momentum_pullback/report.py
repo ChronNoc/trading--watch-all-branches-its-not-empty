@@ -45,6 +45,8 @@ class ReportMeta:
     command: str
     skipped: list[str] = field(default_factory=list)
     generated: str = ""
+    data_notes: list[str] = field(default_factory=list)   # which owned source each day came from
+    mnq_flow_days: int = 0                                 # days whose order flow came from MNQ (no NQ owned)
 
 
 def _price(ticks: int | Decimal) -> str:
@@ -230,7 +232,10 @@ def assumptions(config: StrategyConfig, meta: ReportMeta) -> list[str]:
     items = [
         "Candle prices (OHLC, levels, stops, fills) come from MNQ; delta, CVD, sweeps, absorption and the book come from NQ. "
         "NQ levels are mapped to MNQ prices with the per-second NQ-MNQ basis, so a roll-day contract mismatch does not shift levels.",
-        "NQ trades are taken from the NQ mbp-10 file (which carries every trade), so no separate NQ trades file is bought.",
+        "NQ trades are taken from the NQ mbp-10 file (which carries every trade), so no separate NQ trades file is needed.",
+        "Only data already paid for is used: cached Databento files, files of paid jobs re-downloaded at no charge, and sessions the "
+        "app already imported into data/raw. The tool has no way to buy data. Days read from data/raw use the app importer's clock, "
+        "Databento's ts_recv, instead of ts_event (the difference is microseconds, far below the 1-second decision grid).",
         "Decisions run on a 1-second clock: the trigger is checked at the end of each second from min_wait_sec to max_wait_sec; "
         "stops are checked against every MNQ trade between those decisions.",
         "Momentum: over the last N candles, net move, number of candles in the direction, lower highs / lower lows between "
@@ -267,6 +272,11 @@ def assumptions(config: StrategyConfig, meta: ReportMeta) -> list[str]:
         "A configuration needs at least 20 train trades to be ranked; stability = median composite of a grid point and its one-step neighbours.",
         "Timestamps: every event is ordered by ts_event. Raw files are cached as Databento CSV (zstd); the per-second arrays are cached as .npz.",
     ]
+    if meta.mnq_flow_days:
+        items.insert(0, f"No NQ data was owned for {meta.mnq_flow_days} of {meta.day_count} days, so on those days delta, CVD, sweeps, "
+                     "absorption and the book come from MNQ itself (data.signal_fallback). The order-flow size thresholds "
+                     "(absorption_min_volume, large_order_min_size, liquidity_min_size) were written in NQ contracts; MNQ trades "
+                     "far more contracts per point, so treat the size-based order-flow ablations on those days with caution.")
     if meta.source == "synthetic":
         items.insert(0, "THIS RUN USES SYNTHETIC DATA (seeded random walk). It proves the pipeline works end to end; its numbers say nothing about the strategy's edge.")
     return items
@@ -524,13 +534,14 @@ def write_report(
     if config.data.use_mbo:
         schemas.append(f"{config.data.signal_symbol} mbo (large-order / spoof tracking)")
     data.bullets([
-        f"Source: {'SYNTHETIC seeded data (no market evidence)' if meta.source == 'synthetic' else 'Databento ' + config.data.dataset}",
+        f"Source: {'SYNTHETIC seeded data (no market evidence)' if meta.source == 'synthetic' else 'Databento ' + config.data.dataset + ', only data already paid for'}",
         f"Period: {meta.first_day} to {meta.last_day}, {meta.day_count} regular sessions "
         f"({config.session.start:%H:%M}-{config.session.end:%H:%M} {config.session.timezone})",
         "Symbols and schemas: " + "; ".join(schemas),
         f"Split (chronological): train {meta.split_days[0]} days ({meta.split_spans[0]}), validation {meta.split_days[1]} days "
         f"({meta.split_spans[1]}), test {meta.split_days[2]} days ({meta.split_spans[2]}); the test set was opened once, at the end.",
         "Timeframes: " + ", ".join(_tf_name(tf) for tf in config.timeframes) + " candles, each run through the full protocol.",
+        *[f"Data: {item}" for item in meta.data_notes],
         *[f"Skipped: {item}" for item in meta.skipped],
         f"Reproduce: {meta.command}",
     ])

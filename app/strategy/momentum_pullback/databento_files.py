@@ -45,6 +45,7 @@ class DayFiles:
     signal_book: Path | None
     signal_trades: Path | None = None
     signal_mbo: Path | None = None
+    signal_symbol: str = "NQ"        # product the order flow came from ("MNQ" when no NQ data is owned)
 
 
 def _ticks(values: pd.Series) -> np.ndarray:
@@ -153,19 +154,24 @@ def pulled_orders_from_mbo(path: Path, start_ns: int, length: int, last_px: np.n
     return _pulled_arrays(seconds, sides, prices, sizes)
 
 
-def build_day(files: DayFiles, session: SessionConfig, flow: OrderFlowConfig) -> DayData:
-    """Prepare one day from its cached Databento files."""
+def build_day(files: DayFiles, session: SessionConfig, flow: OrderFlowConfig, *, require_full_session: bool = True) -> DayData:
+    """Prepare one day from its cached Databento files (a day that does not cover the session is refused)."""
     start = session_start_ns(files.day, session)
     length = session.length_sec
-    ts, px, _size, _side = read_trades(files.execution_trades)
-    execution = execution_seconds(ts, px, start, length)
     book = None
     if files.signal_book is not None:
         book, (s_ts, s_px, s_size, s_side) = read_book(files.signal_book, start, length)
     elif files.signal_trades is not None:
         s_ts, s_px, s_size, s_side = read_trades(files.signal_trades)
     else:
-        raise ValueError(f"{files.day}: no signal (NQ) file")
+        raise ValueError(f"{files.day}: no signal file")
+    if files.execution_trades in (files.signal_book, files.signal_trades):
+        ts, px = s_ts, s_px  # one MNQ file serves as both sources: read it once
+    else:
+        ts, px, _size, _side = read_trades(files.execution_trades)
+    if require_full_session:
+        check_coverage(files.day, ts, start, length)
+    execution = execution_seconds(ts, px, start, length)
     signal = signal_trade_seconds(s_ts, s_px, s_size, s_side, start, length)
     pulled = None
     source = "none"
@@ -178,4 +184,19 @@ def build_day(files: DayFiles, session: SessionConfig, flow: OrderFlowConfig) ->
             traded_by_price(s_ts, s_px, s_size, start, length), signal["sig_close"], flow,
         )
         source = "mbp-10"
-    return assemble_day(files.day, start, length, execution, signal, book, pulled, source)
+    return assemble_day(files.day, start, length, execution, signal, book, pulled, source, files.signal_symbol)
+
+
+class IncompleteDay(ValueError):
+    """A day whose execution data does not cover the session (a partial or wrong-hours file)."""
+
+
+def check_coverage(day: date, ts: np.ndarray, start_ns: int, length: int, slack_sec: int = 300) -> None:
+    """Refuse a day whose execution trades start late or stop early (more than ``slack_sec``)."""
+    inside = ts[(ts >= start_ns) & (ts < start_ns + length * NS)]
+    if inside.size == 0:
+        raise IncompleteDay(f"{day}: no execution trades inside the session")
+    first = (int(inside[0]) - start_ns) // NS
+    last = (int(inside[-1]) - start_ns) // NS
+    if first > slack_sec or last < length - slack_sec:
+        raise IncompleteDay(f"{day}: execution trades cover only seconds {first} to {last} of {length}")
